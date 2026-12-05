@@ -64,10 +64,13 @@ pub struct CameraStats {
 
 impl CameraStats {
     /// Sensor frame rate from driver timestamps (`None` until 3+ frames).
+    /// Numerator is PRODUCED frames (dequeued + dropped-before-dequeue, via
+    /// sequence gaps), so a slow consumer cannot under-report the sensor.
     pub fn camera_fps(&self) -> Option<f32> {
         match (self.driver_first_us, self.driver_last_us) {
             (Some(a), Some(b)) if b > a && self.driver_frames > 2 => {
-                Some(self.driver_frames as f32 * 1e6 / (b - a) as f32)
+                let produced = self.driver_frames + self.driver_dropped;
+                Some(produced as f32 * 1e6 / (b - a) as f32)
             }
             _ => None,
         }
