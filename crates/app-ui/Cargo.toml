@@ -25,6 +25,7 @@ hound.workspace = true
 ringbuf.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
+png.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 smithay-client-toolkit.workspace = true
