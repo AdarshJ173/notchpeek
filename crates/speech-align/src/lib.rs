@@ -19,14 +19,17 @@ pub use align::{
 };
 pub use asr::{
     ASR_INFER_EVERY_SAMPLES, ASR_MIN_WINDOW_SAMPLES, ASR_SAMPLE_RATE, ASR_WINDOW_SECONDS,
-    AsrBackend, AsrRunner, AsrStatus, MoonshineFiles, MoonshineRecognizer, MoonshineTranscript,
-    MoonshineVocab, SlidingWindow, TranscriptEvent, find_moonshine_in, find_vocab_for,
-    greedy_ctc_decode, tail_is_silence,
+    AsrBackend, AsrRunner, AsrStatus, MoonshineFiles, MoonshineRecognizer, MoonshineStreamConfig,
+    MoonshineTranscript, MoonshineVocab, SlidingWindow, StableTokenFilter, TranscriptEvent,
+    endpoint_due, find_moonshine_in, find_vocab_for, greedy_ctc_decode, has_repetition_loop,
+    tail_is_silence,
 };
 pub use asr::{
     MOONSHINE_BOS_ID, MOONSHINE_DECODER_CANDIDATES, MOONSHINE_ENCODER_CANDIDATES,
-    MOONSHINE_EOS_ID, MOONSHINE_HOP_SAMPLES, MOONSHINE_MAX_NEW_TOKENS, MOONSHINE_MAX_SAMPLES,
-    MOONSHINE_SILENCE_DBFS, MOONSHINE_TOKENIZER_CANDIDATES, MOONSHINE_VOCAB_SIZE,
+    MOONSHINE_ENDPOINT_CONTEXT_SAMPLES, MOONSHINE_ENDPOINT_DROP_DB,
+    MOONSHINE_ENDPOINT_MIN_NEW_SAMPLES, MOONSHINE_ENDPOINT_SILENCE_SAMPLES, MOONSHINE_EOS_ID,
+    MOONSHINE_HOP_SAMPLES, MOONSHINE_MAX_NEW_TOKENS, MOONSHINE_MAX_SAMPLES, MOONSHINE_SILENCE_DBFS,
+    MOONSHINE_STABLE_MIN_CONFIDENCE, MOONSHINE_TOKENIZER_CANDIDATES, MOONSHINE_VOCAB_SIZE,
     MOONSHINE_WINDOW_SECONDS,
 };
 pub use audio::{

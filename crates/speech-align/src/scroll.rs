@@ -222,7 +222,19 @@ impl ScrollDriver {
                 }
                 if !new_tokens.is_empty() {
                     let before = self.aligner.cursor();
-                    let decision = self.aligner.feed(new_tokens);
+                    let mut decision = self.aligner.feed(new_tokens);
+                    // Rescue forward progress when a garbled prefix dilutes
+                    // the batch below the gate: retry with leading tokens
+                    // trimmed (each retry is microseconds). The full batch
+                    // runs first so restarts still snap back; trims only
+                    // ever advance past non-matching heads.
+                    let mut trimmed = 0;
+                    while decision.kind == AlignKind::Held
+                        && trimmed + 1 < new_tokens.len()
+                    {
+                        trimmed += 1;
+                        decision = self.aligner.feed(&new_tokens[trimmed..]);
+                    }
                     let after = decision.cursor;
                     self.estimator.observe(before, after, decision.kind);
                     match decision.kind {
@@ -403,6 +415,36 @@ mod tests {
         d.update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma"]));
         assert_eq!(d.confirmed_cursor(), 3);
         assert_eq!(d.word_index(), 3);
+    }
+
+    #[test]
+    fn held_batch_retries_with_leading_trim() {
+        // A garbled head dilutes the whole batch below the gate, but the
+        // clean tail still carries the cursor forward after trims.
+        let mut d = ScrollDriver::new(
+            Script::from_text("alpha beta gamma\ndelta epsilon zeta", 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        d.update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma"]));
+        assert_eq!(d.confirmed_cursor(), 3);
+        let cmd = d
+            .update(0.5, 0.9, true, &toks(&["zzz", "qqq", "delta", "epsilon"]))
+            .expect("trim rescue emits");
+        assert_eq!(d.confirmed_cursor(), 5);
+        assert_eq!(cmd.word_index, 5);
+        // Pure garbage never moves the confirmed cursor; the display caps
+        // at one past confirmed, then freezes.
+        let cmd = d
+            .update(0.5, 0.9, true, &toks(&["zzz", "qqq", "www"]))
+            .expect("lead correction emits");
+        assert_eq!(d.confirmed_cursor(), 5);
+        assert!(cmd.word_index <= 6, "lead caps at +1, got {}", cmd.word_index);
+        assert!(d
+            .update(0.5, 0.9, true, &toks(&["zzz", "qqq", "www"]))
+            .is_none());
+        assert_eq!(d.confirmed_cursor(), 5);
     }
 
     #[test]

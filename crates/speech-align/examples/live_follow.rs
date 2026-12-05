@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use speech_align::{
-    AsrRunner, AsrStatus, Script, ScrollDriver, VAD_FRAME_SAMPLES, VadEngine, dbfs_of_rms,
-    energy_of_dbfs, rms_of,
+    AsrRunner, AsrStatus, Script, ScrollDriver, StableTokenFilter, VAD_FRAME_SAMPLES, VadEngine,
+    dbfs_of_rms, energy_of_dbfs, rms_of,
 };
 
 const LINE_HEIGHT_PX: f32 = 24.0;
@@ -103,21 +103,23 @@ fn main() {
     let total = driver.aligner_mut().script().len();
     println!("script: {total} words — speak now");
 
+    let mut stable = StableTokenFilter::new();
     if let Some(wav) = wav_path {
-        drive_wav(&wav, &mut vad, &asr, &mut driver, total);
+        drive_wav(&wav, &mut vad, &asr, &mut stable, &mut driver, total);
     } else {
-        drive_mic(secs, &mut vad, &asr, &mut driver, total);
+        drive_mic(secs, &mut vad, &asr, &mut stable, &mut driver, total);
     }
     println!("\nfinal cursor: word {}/{}", driver.word_index(), total);
     asr.shutdown();
 }
 
-/// Shared per-frame pump: VAD gate + ASR feed + cursor ticks.
-/// Returns the number of fresh ASR tokens consumed on this frame.
+/// Shared per-frame pump: VAD gate + ASR feed + stable-token filter +
+/// cursor ticks. Returns the number of fresh STABLE tokens consumed.
 fn pump_frame(
     frame: &[f32; VAD_FRAME_SAMPLES],
     vad: &mut VadEngine,
     asr: &AsrRunner,
+    stable: &mut StableTokenFilter,
     driver: &mut ScrollDriver,
     total: usize,
     elapsed_s: f32,
@@ -131,7 +133,11 @@ fn pump_frame(
     let mut tokens: Vec<String> = Vec::new();
     for ev in asr.drain_events() {
         println!("  ASR @ {elapsed_s:5.1}s: {:?} (conf {:.2})", ev.text, ev.confidence);
-        tokens.extend(ev.text.split_whitespace().map(|s| s.to_string()));
+        tokens.extend(stable.push(
+            &ev.text.split_whitespace().map(|s| s.to_string()).collect::<Vec<_>>(),
+            ev.confidence,
+            ev.is_final,
+        ));
     }
     if let Some(err) = asr.take_last_error() {
         eprintln!("  asr worker: {err}");
@@ -152,7 +158,7 @@ fn pump_frame(
     tokens.len()
 }
 
-fn drive_wav(path: &Path, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut ScrollDriver, total: usize) {
+fn drive_wav(path: &Path, vad: &mut VadEngine, asr: &AsrRunner, stable: &mut StableTokenFilter, driver: &mut ScrollDriver, total: usize) {
     let mut reader = hound::WavReader::open(path).unwrap_or_else(|e| {
         eprintln!("open {}: {e}", path.display());
         std::process::exit(2);
@@ -176,7 +182,7 @@ fn drive_wav(path: &Path, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut Scr
         let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
         frame.copy_from_slice(chunk);
         let tick = std::time::Instant::now();
-        pump_frame(&frame, vad, asr, driver, total, elapsed);
+        pump_frame(&frame, vad, asr, stable, driver, total, elapsed);
         elapsed += VAD_FRAME_SAMPLES as f32 / 16_000.0;
         // Best-effort real-time pacing (ASR hops block, so this drifts).
         let spent = tick.elapsed();
@@ -191,12 +197,12 @@ fn drive_wav(path: &Path, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut Scr
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
         let frame = [0.0f32; VAD_FRAME_SAMPLES];
-        if pump_frame(&frame, vad, asr, driver, total, elapsed) > 0 {
+        if pump_frame(&frame, vad, asr, stable, driver, total, elapsed) > 0 {
             // First post-audio transcript: the definitive final window (the
             // worker is sequential, so nothing newer is in flight).
             for _ in 0..4 {
                 let frame = [0.0f32; VAD_FRAME_SAMPLES];
-                pump_frame(&frame, vad, asr, driver, total, elapsed);
+                pump_frame(&frame, vad, asr, stable, driver, total, elapsed);
             }
             break;
         }
@@ -206,7 +212,7 @@ fn drive_wav(path: &Path, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut Scr
     eprintln!("wall time: {:?}", t0.elapsed());
 }
 
-fn drive_mic(secs: u64, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut ScrollDriver, total: usize) {
+fn drive_mic(secs: u64, vad: &mut VadEngine, asr: &AsrRunner, stable: &mut StableTokenFilter, driver: &mut ScrollDriver, total: usize) {
     use ringbuf::traits::Consumer as _;
     let clock = Arc::new(core_state::MediaClock::new(48_000));
     let wav_out = std::env::temp_dir().join("lenspeak-live-follow.wav");
@@ -240,7 +246,7 @@ fn drive_mic(secs: u64, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut Scrol
         }
         let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
         frame.copy_from_slice(&buf);
-        pump_frame(&frame, vad, asr, driver, total, elapsed);
+        pump_frame(&frame, vad, asr, stable, driver, total, elapsed);
         elapsed += n as f32 / 16_000.0;
     }
     capture.stop();

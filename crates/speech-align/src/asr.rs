@@ -57,14 +57,31 @@ pub const MOONSHINE_EOS_ID: i64 = 2;
 pub const MOONSHINE_VOCAB_SIZE: usize = 32_768;
 /// Hard stop for one window's greedy loop (far past any 8 s utterance).
 pub const MOONSHINE_MAX_NEW_TOKENS: usize = 96;
-/// Tail window re-transcribed on every hop (6 s keeps one encoder +
-/// decoder pass under the 300 ms update budget on this CPU — measured
-/// ~265 ms release for a 5.7 s window — while still covering ~14 words,
-/// more than the aligner advances per hop).
-pub const MOONSHINE_WINDOW_SECONDS: f32 = 6.0;
-/// New audio per inference hop (2 s): the sub-300 ms cadence budget is met
-/// by running at most one ~100 ms inference per hop.
-pub const MOONSHINE_HOP_SAMPLES: usize = 32_000;
+/// Tail window re-transcribed on every hop (3.5 s keeps one encoder +
+/// decoder pass well under the update budget on this CPU while still
+/// covering ~8 words, more than the aligner advances per hop).
+pub const MOONSHINE_WINDOW_SECONDS: f32 = 3.5;
+/// New audio per inference hop (0.5 s): with ~150 ms per pass the pipeline
+/// keeps up in real time and the first partial lands ~0.6 s after speech
+/// onset.
+pub const MOONSHINE_HOP_SAMPLES: usize = 8_000;
+/// Trailing quiet run that marks a phrase pause for endpoint flushing.
+pub const MOONSHINE_ENDPOINT_SILENCE_SAMPLES: usize = 6_400; // 400 ms
+/// Lookback for the pause-drop detector (quiet end vs. speech head).
+pub const MOONSHINE_ENDPOINT_CONTEXT_SAMPLES: usize = 12_800; // 800 ms
+/// Minimum new audio since the last inference before an endpoint may fire
+/// (300 ms: at most one flush per pause, never a refire loop).
+pub const MOONSHINE_ENDPOINT_MIN_NEW_SAMPLES: usize = 4_800;
+/// Energy drop (dB) from the 400 ms head to the 400 ms tail that counts as
+/// a pause onset. Relative, so it works under steady background noise.
+pub const MOONSHINE_ENDPOINT_DROP_DB: f32 = 8.0;
+/// Partials below this mean token confidence carry no evidence (garbage /
+/// noise decodes) and never reach the aligner.
+pub const MOONSHINE_STABLE_MIN_CONFIDENCE: f32 = 0.30;
+/// How many recent partials form the agreement window.
+pub const MOONSHINE_STABLE_HISTORY_PARTIALS: usize = 6;
+/// Sightings within the window that confirm a token.
+pub const MOONSHINE_STABLE_MIN_SIGHTINGS: usize = 2;
 /// Skip inference entirely when the tail is quieter than this (dBFS):
 /// saves CPU and keeps silence/garbage tokens out of the aligner.
 pub const MOONSHINE_SILENCE_DBFS: f32 = -50.0;
@@ -81,7 +98,8 @@ const MOONSHINE_KV_KINDS: [&str; 4] =
 pub struct TranscriptEvent {
     /// Recognized text for the window (partial until `is_final`).
     pub text: String,
-    /// Finalized utterance (worker only emits partials today).
+    /// Phrase-final flush: VAD-endpointed after a pause, so no revisions
+    /// of this phrase are coming (consumers may flush unconfirmed tails).
     pub is_final: bool,
     /// Mean frame confidence 0.0..=1.0.
     pub confidence: f32,
@@ -121,6 +139,25 @@ pub struct MoonshineFiles {
     pub encoder: PathBuf,
     pub decoder: PathBuf,
     pub tokenizer: PathBuf,
+}
+
+/// Streaming cadence for the Moonshine worker: how much audio each
+/// inference sees and how much new audio triggers the next one.
+#[derive(Debug, Clone, Copy)]
+pub struct MoonshineStreamConfig {
+    /// Tail window re-transcribed per inference, in seconds.
+    pub tail_seconds: f32,
+    /// New audio per inference hop, in samples.
+    pub hop_samples: usize,
+}
+
+impl Default for MoonshineStreamConfig {
+    fn default() -> Self {
+        Self {
+            tail_seconds: MOONSHINE_WINDOW_SECONDS,
+            hop_samples: MOONSHINE_HOP_SAMPLES,
+        }
+    }
 }
 
 /// First candidate triple present in `dir`, or `None` when any leg is
@@ -281,8 +318,14 @@ impl AsrRunner {
     /// three files are present, else falls back to a single CTC logits
     /// model, else reports [`AsrStatus::Unavailable`].
     pub fn try_load_from(dir: &Path) -> Self {
+        Self::try_load_from_with(dir, MoonshineStreamConfig::default())
+    }
+
+    /// Same as [`AsrRunner::try_load_from`] with an explicit streaming
+    /// cadence (tuning harness, A/B comparisons).
+    pub fn try_load_from_with(dir: &Path, cfg: MoonshineStreamConfig) -> Self {
         if let Some(files) = find_moonshine_in(dir) {
-            return Self::load_moonshine(&files);
+            return Self::load_moonshine_with(&files, cfg);
         }
         match core_state::find_model_in(dir, &ASR_MODEL_CANDIDATES) {
             Some(path) => Self::load_ctc_file(&path),
@@ -308,6 +351,11 @@ impl AsrRunner {
 
     /// Moonshine path: encoder + merged decoder + tokenizer, own worker.
     pub fn load_moonshine(files: &MoonshineFiles) -> Self {
+        Self::load_moonshine_with(files, MoonshineStreamConfig::default())
+    }
+
+    /// Moonshine path with an explicit streaming cadence.
+    pub fn load_moonshine_with(files: &MoonshineFiles, cfg: MoonshineStreamConfig) -> Self {
         let recognizer = match MoonshineRecognizer::load(
             &files.encoder,
             &files.decoder,
@@ -331,7 +379,7 @@ impl AsrRunner {
             std::thread::Builder::new()
                 .name("lenspeak-asr".to_string())
                 .spawn(move || {
-                    moonshine_worker_loop(&stop, audio_rx, &event_tx, recognizer, &last_error);
+                    moonshine_worker_loop(&stop, audio_rx, &event_tx, recognizer, cfg, &last_error);
                 })
                 .ok()
         };
@@ -989,6 +1037,16 @@ impl MoonshineRecognizer {
             }
         }
         let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Repetition loops are degenerate decoder states: no evidence.
+        if has_repetition_loop(&ids, 8) {
+            return Ok(MoonshineTranscript {
+                text: String::new(),
+                confidence: 0.0,
+                encode_ms,
+                decode_ms,
+                tokens: steps,
+            });
+        }
         let text = self.vocab.decode(&ids);
         Ok(MoonshineTranscript {
             confidence: if steps == 0 { 0.0 } else { conf_sum / steps as f32 },
@@ -1005,18 +1063,83 @@ pub fn tail_is_silence(tail: &[f32]) -> bool {
     crate::audio::dbfs_of_rms(crate::audio::rms_of(tail)) < MOONSHINE_SILENCE_DBFS
 }
 
-/// Worker body for the Moonshine path: sliding 6 s tail, one inference per
-/// 2 s of new audio, silence-skipped, full-tail partials per hop. The
-/// aligner downstream dedupes re-emitted prefixes (repeats/ad-libs hold).
+/// True when greedy ids degenerated into a repetition loop: the same token
+/// `limit` times consecutively (X X X ...), or any single non-special id
+/// occurring `limit`+ times in the window (BPE splits "Kriva, Kriva, ..."
+/// with commas, so no consecutive run forms - the frequency catches it).
+/// Real speech never decodes either way (the commonest words stay well
+/// under 8 occurrences per window); callers treat it as no evidence.
+pub fn has_repetition_loop(ids: &[i64], limit: usize) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    use std::collections::HashMap;
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    let mut run = 0usize;
+    let mut prev = MOONSHINE_BOS_ID.wrapping_add(1);
+    for &id in ids {
+        if id == prev {
+            run += 1;
+            if run >= limit {
+                return true;
+            }
+        } else {
+            run = 1;
+            prev = id;
+        }
+        if id == MOONSHINE_BOS_ID || id == MOONSHINE_EOS_ID {
+            continue;
+        }
+        let n = counts.entry(id).or_insert(0);
+        *n += 1;
+        if *n >= limit {
+            return true;
+        }
+    }
+    false
+}
+
+/// VAD-endpoint test on the newest 800 ms of audio: fires when the last
+/// 400 ms went quiet after speech in the 400 ms before it (an energy drop
+/// of [`MOONSHINE_ENDPOINT_DROP_DB`] dB or a hard cut to digital silence).
+/// Relative, so steady background noise neither triggers nor masks it; long
+/// pauses don't refire (head goes quiet too), and speech onsets (a rise,
+/// not a drop) never fire. Requires some fresh audio since the last
+/// inference so one pause flushes exactly once.
+pub fn endpoint_due(recent_800ms: &[f32], since_emit: usize) -> bool {
+    if since_emit < MOONSHINE_ENDPOINT_MIN_NEW_SAMPLES {
+        return false;
+    }
+    if recent_800ms.len() < MOONSHINE_ENDPOINT_CONTEXT_SAMPLES {
+        return false;
+    }
+    let split = recent_800ms.len() - MOONSHINE_ENDPOINT_SILENCE_SAMPLES;
+    let (head, end) = recent_800ms.split_at(split);
+    let head_db = crate::audio::dbfs_of_rms(crate::audio::rms_of(head));
+    if !head_db.is_finite() {
+        return false; // no speech in the head: mid-pause or all quiet
+    }
+    let end_db = crate::audio::dbfs_of_rms(crate::audio::rms_of(end));
+    if !end_db.is_finite() {
+        return true; // hard cut to digital silence after speech
+    }
+    head_db - end_db >= MOONSHINE_ENDPOINT_DROP_DB
+}
+
+/// Worker body for the Moonshine path: sliding tail, one inference per hop
+/// of new audio plus VAD-endpoint flushes at phrase pauses,
+/// silence-skipped, full-tail partials per hop. The aligner downstream
+/// dedupes re-emitted prefixes (repeats/ad-libs hold).
 fn moonshine_worker_loop(
     stop: &AtomicBool,
     audio_rx: crossbeam_channel::Receiver<Vec<f32>>,
     event_tx: &crossbeam_channel::Sender<TranscriptEvent>,
     mut recognizer: MoonshineRecognizer,
+    cfg: MoonshineStreamConfig,
     last_error: &Mutex<Option<String>>,
 ) {
-    let mut window =
-        SlidingWindow::new((ASR_SAMPLE_RATE as f32 * MOONSHINE_WINDOW_SECONDS) as usize);
+    let tail_len = ((ASR_SAMPLE_RATE as f32 * cfg.tail_seconds).max(1.0)) as usize;
+    let mut window = SlidingWindow::new(tail_len.max(ASR_MIN_WINDOW_SAMPLES));
     let mut since_emit = 0usize;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1034,29 +1157,131 @@ fn moonshine_worker_loop(
             since_emit += chunk.len();
             window.push(&chunk);
         }
-        if since_emit < MOONSHINE_HOP_SAMPLES || window.len() < ASR_MIN_WINDOW_SAMPLES {
+        if window.len() < ASR_MIN_WINDOW_SAMPLES {
             continue;
         }
-        since_emit = 0;
-        let tail = window.tail((ASR_SAMPLE_RATE as f32 * MOONSHINE_WINDOW_SECONDS) as usize);
-        if tail_is_silence(&tail) {
-            continue;
-        }
-        match recognizer.transcribe(&tail) {
-            Ok(t) => {
-                if t.text.is_empty() {
-                    continue;
+        let hop_due = since_emit >= cfg.hop_samples;
+        let recent = window.tail(MOONSHINE_ENDPOINT_CONTEXT_SAMPLES);
+        if hop_due || endpoint_due(&recent, since_emit) {
+            let is_final = !hop_due;
+            since_emit = 0;
+            let tail = window.tail(tail_len);
+            if tail_is_silence(&tail) {
+                continue;
+            }
+            match recognizer.transcribe(&tail) {
+                Ok(t) => {
+                    if t.text.is_empty() {
+                        continue;
+                    }
+                    let _ = event_tx.try_send(TranscriptEvent {
+                        text: t.text,
+                        is_final,
+                        confidence: t.confidence,
+                    });
                 }
-                let _ = event_tx.try_send(TranscriptEvent {
-                    text: t.text,
-                    is_final: false,
-                    confidence: t.confidence,
-                });
-            }
-            Err(e) => {
-                *last_error.lock() = Some(e);
+                Err(e) => {
+                    *last_error.lock() = Some(e);
+                }
             }
         }
+    }
+}
+
+/// Confidence-gated agreement filter between the streaming ASR and the
+/// aligner: a token is forwarded once it has been sighted twice in the last
+/// six high-confidence partials (order-preserving, deduped against
+/// everything already forwarded).
+///
+/// Rationale: mid-window partials are unstable (mid-word cuts, revision as
+/// the window slides), and every script word stays inside the 3.5 s tail
+/// for ~7 hops, so a token sighted twice in the last six partials is
+/// confirmed by two independent decodes — one hop of latency for a large drop
+/// in garbage reaching the cursor. Low-confidence partials are dropped
+/// without poisoning the agreement chain.
+#[derive(Debug, Default)]
+pub struct StableTokenFilter {
+    /// Normalized recent high-confidence partials (agreement witnesses,
+    /// oldest first, capped at [`MOONSHINE_STABLE_HISTORY_PARTIALS`]).
+    /// Only non-empty partials are recorded: silence carries no votes.
+    history: VecDeque<Vec<String>>,
+    /// Normalized tokens ever forwarded (dedup bookkeeping, in order).
+    confirmed: Vec<String>,
+}
+
+impl StableTokenFilter {
+    /// New filter (no history: the first partial only primes agreement).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one partial; returns the newly-stable surface tokens to forward
+    /// to the aligner (possibly empty). Comparison is on normalized forms
+    /// (matching [`crate::align::Aligner`]); output keeps surface forms.
+    /// `is_final` marks a VAD-endpointed phrase-final flush: no revisions
+    /// of this phrase are coming, so the unconfirmed tail is flushed too
+    /// (still confidence-gated; the aligner holds non-matching tokens).
+    pub fn push(
+        &mut self,
+        tokens: &[String],
+        confidence: f32,
+        is_final: bool,
+    ) -> Vec<String> {
+        if confidence < MOONSHINE_STABLE_MIN_CONFIDENCE || tokens.is_empty() {
+            return Vec::new();
+        }
+        let cur: Vec<(String, String)> = tokens
+            .iter()
+            .map(|t| (t.clone(), crate::phonetics::normalize_word(t)))
+            .filter(|(_, n)| !n.is_empty())
+            .collect();
+        let overlap = Self::overlap(&self.confirmed, &cur);
+        // Witness the partial, then forward every new-tail token with
+        // enough sightings, in order. Tokens seen fewer times than the bar
+        // are skipped but don't block later ones (window edges churn while
+        // middles hold); already-forwarded tokens are skipped, never
+        // re-emitted. The aligner absorbs the gaps.
+        self.history.push_back(cur.iter().map(|(_, n)| n.clone()).collect());
+        while self.history.len() > MOONSHINE_STABLE_HISTORY_PARTIALS {
+            self.history.pop_front();
+        }
+        let mut out = Vec::new();
+        for (surface, norm) in &cur[overlap..] {
+            let seen_enough = self.sightings(norm) >= MOONSHINE_STABLE_MIN_SIGHTINGS;
+            // Phrase-final flush: forward the unconfirmed tail too — no
+            // revisions are coming, and the aligner holds non-matches.
+            if !seen_enough && !is_final {
+                continue;
+            }
+            if !self.confirmed.contains(norm) {
+                self.confirmed.push(norm.clone());
+                out.push(surface.clone());
+            }
+        }
+        out
+    }
+
+    /// Sightings of `token` in distinct agreement-window partials
+    /// (including current). Counts partials, not occurrences, so a word
+    /// repeated inside one partial never confirms itself.
+    fn sightings(&self, token: &str) -> usize {
+        self.history.iter().filter(|p| p.iter().any(|t| t == token)).count()
+    }
+
+    /// Longest prefix of `cur` that continues `confirmed` (a suffix match).
+    fn overlap(confirmed: &[String], cur: &[(String, String)]) -> usize {
+        let max_o = cur.len().min(confirmed.len());
+        for o in (0..=max_o).rev() {
+            if o == 0
+                || cur[..o]
+                    .iter()
+                    .map(|(_, n)| n)
+                    .eq(confirmed[confirmed.len() - o..].iter())
+            {
+                return o;
+            }
+        }
+        0
     }
 }
 
@@ -1252,6 +1477,126 @@ mod tests {
         assert!(!tail_is_silence(&tone));
     }
 
+    fn loud_tone(n: usize) -> Vec<f32> {
+        // 0.3-amplitude 440 Hz tone (~-13 dBFS): synthetic "speech band".
+        (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.3)
+            .collect()
+    }
+
+    #[test]
+    fn endpoint_fires_on_pause_not_on_speech_or_silence() {
+        // Continuous speech: no drop, never fires (whatever the cadence).
+        let cont = loud_tone(MOONSHINE_ENDPOINT_CONTEXT_SAMPLES);
+        assert!(!endpoint_due(&cont, 0), "too soon anyway");
+        assert!(!endpoint_due(&cont, 999_999), "no pause in speech");
+        // Speech cut to digital silence: fires once cadence allows.
+        let mut cut = loud_tone(MOONSHINE_ENDPOINT_SILENCE_SAMPLES);
+        cut.extend(vec![0.0; MOONSHINE_ENDPOINT_SILENCE_SAMPLES]);
+        assert!(!endpoint_due(&cut, 0), "cadence gate");
+        assert!(!endpoint_due(&cut, MOONSHINE_ENDPOINT_MIN_NEW_SAMPLES - 1));
+        assert!(endpoint_due(&cut, MOONSHINE_ENDPOINT_MIN_NEW_SAMPLES));
+        // Speech fading to room tone (-63 dBFS): relative drop still fires.
+        let mut fade = loud_tone(MOONSHINE_ENDPOINT_SILENCE_SAMPLES);
+        fade.extend(vec![0.001; MOONSHINE_ENDPOINT_SILENCE_SAMPLES]);
+        assert!(endpoint_due(&fade, 99_999));
+        // Long pause (quiet head, quieter tail): no refire.
+        let mut pause = vec![0.001; MOONSHINE_ENDPOINT_SILENCE_SAMPLES];
+        pause.extend(vec![0.0005; MOONSHINE_ENDPOINT_SILENCE_SAMPLES]);
+        assert!(!endpoint_due(&pause, 99_999));
+        // Speech onset (a rise, not a drop): never an endpoint.
+        let mut onset = vec![0.001; MOONSHINE_ENDPOINT_SILENCE_SAMPLES];
+        onset.extend(loud_tone(MOONSHINE_ENDPOINT_SILENCE_SAMPLES));
+        assert!(!endpoint_due(&onset, 99_999));
+        // Short buffers can't endpoint.
+        assert!(!endpoint_due(&loud_tone(100), 99_999));
+        assert!(!endpoint_due(&[], 99_999));
+    }
+
+    fn toks(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn repetition_loops_detected() {
+        assert!(!has_repetition_loop(&[], 8));
+        assert!(!has_repetition_loop(&[1, 450, 4996, 17354, 2], 8));
+        assert!(!has_repetition_loop(&[5; 7], 8));
+        assert!(has_repetition_loop(&[5; 8], 8));
+        assert!(has_repetition_loop(&[1, 7, 7, 7, 7, 7, 7, 7, 7, 2], 8));
+        assert!(!has_repetition_loop(&[1, 7, 7, 7, 7, 7, 7, 7, 7, 2], 9));
+        // Word cycle with separators: no consecutive run, but one id
+        // dominates the window.
+        assert!(has_repetition_loop(&[1, 9, 3, 9, 3, 9, 3, 9, 3, 9, 3, 9, 3, 9, 3, 9, 3, 2], 8));
+        assert!(!has_repetition_loop(&[1, 2], 0));
+    }
+
+    #[test]
+    fn stable_filter_forwards_tokens_seen_twice_in_order() {
+        let mut f = StableTokenFilter::new();
+        // First partial only primes: nothing is stable yet.
+        assert!(f.push(&toks(&["the", "quick"]), 0.9, false).is_empty());
+        // Second partial confirms the shared prefix; "brown" waits a hop.
+        assert_eq!(f.push(&toks(&["The", "quick", "brown"]), 0.9, false), toks(&["The", "quick"]));
+        // Window slides ("The" falls out): still extends, in order.
+        assert_eq!(f.push(&toks(&["quick", "brown", "fox"]), 0.9, false), toks(&["brown"]));
+        assert_eq!(f.push(&toks(&["brown", "fox", "jumped"]), 0.9, false), toks(&["fox"]));
+        // Low confidence: dropped without poisoning the chain.
+        assert!(f.push(&toks(&["zzz"]), 0.1, false).is_empty());
+        assert_eq!(
+            f.push(&toks(&["brown", "fox", "jumped", "over"]), 0.9, false),
+            toks(&["jumped"])
+        );
+        // Garbled revision: only already-confirmed tokens plus genuinely
+        // re-evidenced ones ("over") flow; the unseen RED never does.
+        assert_eq!(
+            f.push(&toks(&["quick", "RED", "fox", "jumped", "over"]), 0.9, false),
+            toks(&["over"])
+        );
+        // Recovery forwards genuinely new twice-sighted tokens (deduped).
+        assert_eq!(
+            f.push(&toks(&["brown", "fox", "jumped", "over", "the"]), 0.9, false),
+            toks(&["over"])
+        );
+        assert!(f
+            .push(&toks(&["the", "quick", "brown", "fox", "jumped", "over", "the", "lazy"]), 0.9, false)
+            .is_empty());
+        assert_eq!(
+            f.push(&toks(&["the", "quick", "brown", "fox", "jumped", "over", "the", "lazy", "dog"]), 0.9, false),
+            toks(&["lazy"])
+        );
+    }
+
+    #[test]
+    fn final_flush_forwards_the_unconfirmed_tail() {
+        let mut f = StableTokenFilter::new();
+        assert!(f.push(&toks(&["the", "quick"]), 0.9, false).is_empty());
+        // Phrase-final (VAD-endpointed): no revisions are coming, so the
+        // unconfirmed tail flushes instead of starving.
+        assert_eq!(
+            f.push(&toks(&["the", "quick", "brown", "fox"]), 0.9, true),
+            toks(&["the", "quick", "brown", "fox"])
+        );
+    }
+
+    #[test]
+    fn stable_filter_ignores_empty_and_low_confidence() {
+        let mut f = StableTokenFilter::new();
+        assert!(f.push(&[], 0.95, false).is_empty());
+        assert!(f.push(&toks(&["hello"]), 0.0, false).is_empty());
+        assert!(f.push(&toks(&["hello"]), MOONSHINE_STABLE_MIN_CONFIDENCE - 0.01, false).is_empty());
+        // Chain unpoisoned: agreement still works after the junk.
+        assert!(f.push(&toks(&["hello", "world"]), 0.9, false).is_empty());
+        assert_eq!(
+            f.push(&toks(&["hello", "world", "again"]), 0.9, false),
+            toks(&["hello", "world"])
+        );
+        assert_eq!(
+            f.push(&toks(&["hello", "world", "again", "now"]), 0.9, false),
+            toks(&["again"])
+        );
+    }
+
     /// Real-model tests below run only when `LENSPEAK_TEST_MODELS_DIR`
     /// points at a directory holding the Moonshine triple
     /// (`moonshine_tiny_encoder.onnx`, `moonshine_tiny_decoder_merged.onnx`,
@@ -1359,46 +1704,70 @@ mod tests {
             AsrStatus::Unavailable { reason, .. } => panic!("triple present: {reason}"),
         }
         let pcm = read_fixture_wav(&dir);
-        // Stream the fixture in mic-sized chunks, then keep it looping: each
-        // 2 s hop emits a partial (early windows are mid-word and unstable
-        // by nature), and once per cycle a hop trips near the fixture end
-        // with the full sentence. Streaming converges — so wait for the
-        // key phrase instead of asserting on the first partial.
-        for chunk in pcm.chunks(4096) {
-            let _ = runner.push_audio(chunk);
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut last_text = String::new();
-        let mut saw_key_phrase = false;
-        while std::time::Instant::now() < deadline {
-            // Keep the window fed so the hop cadence trips (drops are
-            // fine — the channel is bounded by design).
-            for chunk in pcm.chunks(16384) {
-                let _ = runner.push_audio(chunk);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                for ev in runner.drain_events() {
-                    if ev.text.is_empty() {
-                        continue;
-                    }
-                    last_text = ev.text.clone();
-                    if normalize_transcript(&last_text).contains("quick brown fox") {
-                        saw_key_phrase = true;
-                        break;
-                    }
-                }
-                if saw_key_phrase || std::time::Instant::now() >= deadline {
-                    break;
-                }
-            }
-            if saw_key_phrase {
+        // One pass of speech followed by trailing silence (no looping:
+        // wraps create fake boundaries real speech never has), paced at
+        // real time so hops and the sliding window see the audio the way a
+        // microphone delivers it. Hops fire during the feed, the endpoint
+        // flushes at the speech→silence edge. The full consumer chain —
+        // stable filter into the hybrid driver — must converge the CONFIRMED
+        // cursor onto the sentence end (the product contract; intermediate
+        // stable text may carry revision warts the aligner absorbs).
+        let mut feed: Vec<f32> = pcm.clone();
+        feed.extend(vec![0.0f32; 16_000]); // 1 s trailing silence
+        let body = "the quick brown fox jumped over the lazy dog near the quiet river bank\nsecond line about the studio lights";
+        let mut driver = crate::scroll::ScrollDriver::new(
+            crate::align::Script::from_text(body, 24.0),
+            core_state::config::ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        let mut stable = StableTokenFilter::new();
+        let frame_dt = std::time::Duration::from_secs_f32(512.0 / 16_000.0);
+        let mut max_lead = 0usize;
+        for (frames, chunk) in feed.chunks(512).enumerate() {
+            if chunk.len() < 512 {
                 break;
             }
+            let tick = std::time::Instant::now();
+            let _ = runner.push_audio(chunk);
+            let mut fresh: Vec<String> = Vec::new();
+            for ev in runner.drain_events() {
+                let toks: Vec<String> =
+                    ev.text.split_whitespace().map(|s| s.to_string()).collect();
+                let stable_toks = stable.push(&toks, ev.confidence, ev.is_final);
+                eprintln!("  raw={:?} final={} stable={stable_toks:?}", ev.text, ev.is_final);
+                fresh.extend(stable_toks);
+            }
+            // Speaking while the fixture plays, silent through the tail.
+            let speaking = frames as f32 * 512.0 < pcm.len() as f32;
+            driver.update(512.0 / 16_000.0, 0.9, speaking, &fresh);
+            let confirmed = driver.confirmed_cursor();
+            max_lead = max_lead.max(driver.word_index().saturating_sub(confirmed));
+            assert!(
+                confirmed <= 15,
+                "confirmed cursor must never run past the spoken line, got {confirmed}"
+            );
+            let spent = tick.elapsed();
+            if spent < frame_dt {
+                std::thread::sleep(frame_dt - spent);
+            }
         }
-        assert!(
-            saw_key_phrase,
-            "no transcript event converged on the key phrase; last: {last_text:?}"
-        );
-        eprintln!("runner converged: {last_text:?}");
+        // Flush: the worker may still hold a final hop.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while driver.confirmed_cursor() != 14 && std::time::Instant::now() < deadline {
+            let mut fresh: Vec<String> = Vec::new();
+            for ev in runner.drain_events() {
+                let toks: Vec<String> =
+                    ev.text.split_whitespace().map(|s| s.to_string()).collect();
+                let stable_toks = stable.push(&toks, ev.confidence, ev.is_final);
+                fresh.extend(stable_toks);
+            }
+            driver.update(512.0 / 16_000.0, 0.0, false, &fresh);
+            max_lead = max_lead.max(driver.word_index().saturating_sub(driver.confirmed_cursor()));
+            std::thread::sleep(frame_dt);
+        }
+        eprintln!("pipeline: confirmed={} max_lead={max_lead}", driver.confirmed_cursor());
+        assert_eq!(driver.confirmed_cursor(), 14, "stable stream must converge the cursor");
+        assert!(max_lead <= 8, "predictive lead must stay bounded, got {max_lead}");
         // No worker errors along the way.
         assert!(runner.take_last_error().is_none());
     }
