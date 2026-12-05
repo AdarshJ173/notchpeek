@@ -1359,12 +1359,17 @@ mod tests {
             AsrStatus::Unavailable { reason, .. } => panic!("triple present: {reason}"),
         }
         let pcm = read_fixture_wav(&dir);
-        // Stream the fixture in mic-sized chunks, then wait for the hop.
+        // Stream the fixture in mic-sized chunks, then keep it looping: each
+        // 2 s hop emits a partial (early windows are mid-word and unstable
+        // by nature), and once per cycle a hop trips near the fixture end
+        // with the full sentence. Streaming converges — so wait for the
+        // key phrase instead of asserting on the first partial.
         for chunk in pcm.chunks(4096) {
-            assert!(runner.push_audio(chunk));
+            let _ = runner.push_audio(chunk);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let mut got: Option<TranscriptEvent> = None;
+        let mut last_text = String::new();
+        let mut saw_key_phrase = false;
         while std::time::Instant::now() < deadline {
             // Keep the window fed so the hop cadence trips (drops are
             // fine — the channel is bounded by design).
@@ -1372,26 +1377,29 @@ mod tests {
                 let _ = runner.push_audio(chunk);
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 for ev in runner.drain_events() {
-                    if !ev.text.is_empty() {
-                        got = Some(ev);
+                    if ev.text.is_empty() {
+                        continue;
+                    }
+                    last_text = ev.text.clone();
+                    if normalize_transcript(&last_text).contains("quick brown fox") {
+                        saw_key_phrase = true;
                         break;
                     }
                 }
-                if got.is_some() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
+                if saw_key_phrase || std::time::Instant::now() >= deadline {
                     break;
                 }
             }
-            if got.is_some() {
+            if saw_key_phrase {
                 break;
             }
         }
-        let ev = got.expect("runner must emit a transcript for speech");
-        eprintln!("runner event: {:?} (conf {:.3})", ev.text, ev.confidence);
-        assert!(normalize_transcript(&ev.text).contains("quick brown fox"));
-        // Silence in: no crash, error stays clear.
+        assert!(
+            saw_key_phrase,
+            "no transcript event converged on the key phrase; last: {last_text:?}"
+        );
+        eprintln!("runner converged: {last_text:?}");
+        // No worker errors along the way.
         assert!(runner.take_last_error().is_none());
     }
 }
