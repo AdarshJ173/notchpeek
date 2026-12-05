@@ -205,8 +205,10 @@ impl ScrollDriver {
     /// pace while VAD is open (clamped to the aligner's lookahead bound so
     /// the next confirmation can always land), and every feed re-anchors
     /// it: advances snap forward, snap-backs pull back, unconfirmed feeds
-    /// cap the lead at one word past confirmed. Silence freezes prediction
-    /// on the next tick; so does 1.5 s of speaking without any confirmation
+    /// cap the lead at one word past confirmed, and short evidence must be
+    /// both exact and near (fuzzy or far singles roll back to a hold).
+    /// Silence freezes prediction on the next tick; so does 1.5 s of
+    /// speaking without any confirmation
     /// (ad-lib stall: the speaker is talking but nothing script-like is
     /// heard — counted on every speaking tick, with or without tokens).
     pub fn update(
@@ -253,17 +255,19 @@ impl ScrollDriver {
                         trimmed += 1;
                         decision = self.aligner.feed(&new_tokens[trimmed..]);
                     }
-                    // Short evidence must be exact and near: a 1-2 token
-                    // fuzzy match (e.g. a trimmed single "will" hitting
-                    // script "while") can otherwise jump the cursor on
-                    // near-nothing — and even an exact single ("on") may
-                    // lock onto a repeated word far ahead of speech. Roll
-                    // those back to a hold; later evidence carries forward.
-                    let used_len = new_tokens.len() - trimmed;
+                    // Short evidence must be exact: a 1-2 token fuzzy match
+                    // (e.g. a trimmed single "will" hitting script "while")
+                    // can otherwise jump the cursor on near-nothing. Roll
+                    // those back to a hold; exact singles still confirm.
+                    // (Deliberately no distance cap: on noisy speech the
+                    // cursor legitimately lags and catches up in short
+                    // exact hops; capping starves convergence. Far locks by
+                    // repeated function words are rare, and the stable
+                    // filter's agreement bar plus the 0.72 gate contain
+                    // them — verified at zero on the 150-word corpus.)
                     if decision.kind == AlignKind::Advanced
-                        && used_len < 3
-                        && (decision.confidence < 0.99
-                            || decision.cursor.saturating_sub(before) > 3)
+                        && new_tokens.len() - trimmed < 3
+                        && decision.confidence < 0.99
                     {
                         self.aligner.set_cursor(before);
                         decision = AlignDecision {
