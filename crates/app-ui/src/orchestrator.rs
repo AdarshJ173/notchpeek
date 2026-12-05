@@ -228,6 +228,31 @@ fn lane_main(
             "Silero VAD missing — energy-gate VAD in use".to_string(),
         ));
     }
+    emit(LaneEvent::Ready);
+    // Armed lanes idle here (models + ffmpeg already warm) until the
+    // countdown ends, so capture starts exactly at "Go".
+    let mut stop_requested = false;
+    let mut paused = false;
+    let mut go = !params.armed;
+    while !go {
+        match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(LaneCmd::Go) => go = true,
+            Ok(LaneCmd::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                // Cancelled during the countdown: nothing was captured.
+                return;
+            }
+            Ok(LaneCmd::SetPaused(p)) => paused = p,
+            Ok(LaneCmd::SetWpm(w)) => driver.set_wpm(w),
+            Ok(LaneCmd::SetEngine(m, w)) => {
+                driver.set_mode(m);
+                driver.set_wpm(w);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    // Discard frames queued while warming up; the take starts now.
+    while video_rx.try_recv().is_ok() {}
+
     // --- recorder (supervised ffmpeg child; pre-probed encoder preferred) ---
     let recorder = match start_recording(
         params.raw_path.clone(),
@@ -242,32 +267,6 @@ fn lane_main(
         }
     };
 
-    emit(LaneEvent::Ready);
-    // Armed lanes idle here (models + ffmpeg already warm) until the
-    // countdown ends, so capture starts exactly at "Go".
-    let mut stop_requested = false;
-    let mut paused = false;
-    let mut go = !params.armed;
-    while !go {
-        match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
-            Ok(LaneCmd::Go) => go = true,
-            Ok(LaneCmd::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                // Cancelled during the countdown: nothing was captured.
-                let _ = recorder.stop();
-                let _ = std::fs::remove_file(&params.raw_path);
-                return;
-            }
-            Ok(LaneCmd::SetPaused(p)) => paused = p,
-            Ok(LaneCmd::SetWpm(w)) => driver.set_wpm(w),
-            Ok(LaneCmd::SetEngine(m, w)) => {
-                driver.set_mode(m);
-                driver.set_wpm(w);
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-        }
-    }
-    // Discard frames queued while warming up; the take starts now.
-    while video_rx.try_recv().is_ok() {}
 
     // --- audio capture: own cpal stream → ring → FrontEnd ---
     let audio = match AudioTap::start(&params.wav_path, Arc::clone(&clock)) {
