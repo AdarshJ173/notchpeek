@@ -298,9 +298,9 @@ fn align_window(ref_words: &[ScriptWord], hyp: &[String]) -> Option<WindowMatch>
     };
     // Substitution cache: sub[i][j] for ref i x hyp j.
     let mut sub = vec![vec![0.0f32; n]; m];
-    for i in 0..m {
-        for j in 0..n {
-            sub[i][j] = score_1to1(i, j);
+    for (i, row) in sub.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = score_1to1(i, j);
         }
     }
     // Concatenated compound scores (cached joins/keys from above).

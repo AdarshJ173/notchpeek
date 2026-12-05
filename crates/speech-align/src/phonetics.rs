@@ -358,7 +358,7 @@ pub fn double_metaphone(word: &str) -> (String, String) {
                     primary.push_str("KL");
                     secondary.push('L');
                     pos += 2;
-                } else if pos == 0
+                } else if (pos == 0
                     && (get_at(&w, pos + 1) == 'Y'
                         || starts_at(
                             &w,
@@ -367,15 +367,11 @@ pub fn double_metaphone(word: &str) -> (String, String) {
                                 "ES", "EP", "EB", "EL", "EY", "IB", "IL", "IN", "IE",
                                 "EI", "ER",
                             ],
-                        ))
-                {
-                    primary.push('K');
-                    secondary.push('J');
-                    pos += 2;
-                } else if (starts_at(&w, pos + 1, &["ER"]) || get_at(&w, pos + 1) == 'Y')
-                    && !starts_at(&w, 0, &["DANGER", "RANGER", "MANGER"])
-                    && !starts_at(&w, pos - 1, &["E", "I"])
-                    && !starts_at(&w, pos - 1, &["RGY", "OGY"])
+                        )))
+                    || ((starts_at(&w, pos + 1, &["ER"]) || get_at(&w, pos + 1) == 'Y')
+                        && !starts_at(&w, 0, &["DANGER", "RANGER", "MANGER"])
+                        && !starts_at(&w, pos - 1, &["E", "I"])
+                        && !starts_at(&w, pos - 1, &["RGY", "OGY"]))
                 {
                     primary.push('K');
                     secondary.push('J');
@@ -436,10 +432,9 @@ pub fn double_metaphone(word: &str) -> (String, String) {
                     {
                         primary.push('J');
                         secondary.push('H');
-                    } else if pos == last {
-                        push_both(&mut primary, &mut secondary, 'J');
-                    } else if !matches!(get_at(&w, pos + 1), 'L' | 'T' | 'K' | 'S' | 'N' | 'M' | 'B' | 'Z')
-                        && !matches!(get_at(&w, pos - 1), 'S' | 'K' | 'L')
+                    } else if pos == last
+                        || (!matches!(get_at(&w, pos + 1), 'L' | 'T' | 'K' | 'S' | 'N' | 'M' | 'B' | 'Z')
+                            && !matches!(get_at(&w, pos - 1), 'S' | 'K' | 'L'))
                     {
                         push_both(&mut primary, &mut secondary, 'J');
                     }
@@ -599,10 +594,7 @@ pub fn double_metaphone(word: &str) -> (String, String) {
                 }
             }
             'T' => {
-                if starts_at(&w, pos, &["TION"]) {
-                    push_both(&mut primary, &mut secondary, 'X');
-                    pos += 3;
-                } else if starts_at(&w, pos, &["TIA", "TCH"]) {
+                if starts_at(&w, pos, &["TION"]) || starts_at(&w, pos, &["TIA", "TCH"]) {
                     push_both(&mut primary, &mut secondary, 'X');
                     pos += 3;
                 } else if starts_at(&w, pos, &["TH"]) || starts_at(&w, pos, &["TTH"]) {
@@ -811,7 +803,7 @@ fn ascii_similarity(a: &[u8], b: &[u8]) -> f32 {
 fn fill_pairs(bytes: &[u8], out: &mut [u16]) -> usize {
     if bytes.len() < 2 {
         if let Some(&c) = bytes.first() {
-            out[0] = (u16::from(c) << 8) | 0x00;
+            out[0] = u16::from(c) << 8;
             return 1;
         }
         return 0;
@@ -848,8 +840,8 @@ fn sort_dedup_count(v: &mut [u16], n: usize) -> usize {
 fn lev_bytes(a: &[u8], b: &[u8]) -> usize {
     let mut prev = [0usize; 65];
     let mut cur = [0usize; 65];
-    for j in 0..=b.len() {
-        prev[j] = j;
+    for (j, slot) in prev.iter_mut().enumerate().take(b.len() + 1) {
+        *slot = j;
     }
     for i in 1..=a.len() {
         cur[0] = i;
@@ -896,14 +888,7 @@ fn starts_at(w: &[char], pos: isize, prefixes: &[&str]) -> bool {
     // Allocation-free prefix test: all Double-Metaphone prefixes are
     // short ASCII, compared char-by-char against the word slice.
     prefixes.iter().any(|p| {
-        let mut wi = start;
-        for c in p.chars() {
-            if wi >= w.len() || w[wi] != c {
-                return false;
-            }
-            wi += 1;
-        }
-        true
+        p.chars().enumerate().all(|(k, c)| w.get(start + k) == Some(&c))
     })
 }
 
