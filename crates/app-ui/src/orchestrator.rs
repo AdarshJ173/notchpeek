@@ -341,8 +341,9 @@ fn lane_main(
 fn push_frame_to_recorder(recorder: &RunningRecorder, frame: &VideoFrame) -> Result<(), String> {
     // Recorder expects exactly width*height*3 RGB bytes; resampling is out
     // of scope — frames come from the negotiated capture format, and the
-    // take is configured from that same format, so sizes must agree.
-    recorder.push_video(&frame.rgb)
+    // take is configured from that same format, so sizes must agree. The
+    // media-clock pts keeps the mux on the shared A/V timeline.
+    recorder.push_video(&frame.rgb, frame.pts_us)
 }
 
 // ---------------------------------------------------------------------------

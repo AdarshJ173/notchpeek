@@ -105,6 +105,7 @@ fn accordion_camera(app: &mut StudioApp, ui: &mut egui::Ui) {
             } else {
                 let mut idx = app.camera_index.min(app.camera_names.len().saturating_sub(1));
                 egui::ComboBox::from_label("Device")
+                    .width(190.0)
                     .selected_text(app.camera_names.get(idx).map(String::as_str).unwrap_or("?"))
                     .show_ui(ui, |ui| {
                         for (i, name) in app.camera_names.iter().enumerate() {
@@ -178,11 +179,11 @@ fn accordion_camera(app: &mut StudioApp, ui: &mut egui::Ui) {
                     apply = true;
                 }
             }
-            apply |= ui.add(egui::Slider::new(&mut u.sharpness, 0..=100).text("Firmware sharpness (spec: 0)")).changed();
+            apply |= ui.add(egui::Slider::new(&mut u.sharpness, 0..=100).text("Sharpness (spec 0)")).changed();
             if apply {
                 app.apply_uvc();
             }
-            if ui.button("Apply spec defaults (sharpness 0, auto AE/WB)").clicked() {
+            if ui.button("Apply spec defaults").clicked() {
                 app.config.uvc.sharpness = 0;
                 app.config.uvc.lock_auto_exposure = false;
                 app.config.uvc.lock_auto_white_balance = false;

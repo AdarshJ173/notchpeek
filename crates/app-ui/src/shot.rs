@@ -122,7 +122,7 @@ fn screenshot_inner(path_arg: &str) -> Result<Vec<PathBuf>, String> {
 
 fn wgsl_pad(bytes_per_row: u32) -> u32 {
     const ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    ((bytes_per_row + ALIGN - 1) / ALIGN) * ALIGN
+    bytes_per_row.div_ceil(ALIGN) * ALIGN
 }
 
 /// Paint one full UI frame of `app` into the offscreen texture and copy it
@@ -157,21 +157,11 @@ fn render_one(
         )),
         ..Default::default()
     };
-    // Same widget tree as the windowed Runner (top tab strip, bottom
-    // transport, then the active tab). No pointer input is fed, so this is
-    // the at-rest layout a user sees on launch.
+    // Same widget tree as the windowed Runner (shared top_bar_ui,
+    // transport_ui, tab bodies). No pointer input is fed, so this is the
+    // at-rest layout a user sees on launch.
     let mut full = ctx.run_ui(raw, |ui| {
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut app.tab, Tab::Scripts, "Scripts");
-                ui.selectable_value(&mut app.tab, Tab::Studio, "Camera Studio");
-                ui.separator();
-                ui.small(if app.dark { "dark" } else { "light" });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(egui::RichText::new("LENSPEAK").monospace().strong());
-                });
-            });
-        });
+        crate::app::top_bar_ui(app, ui);
         crate::transport::transport_ui(app, ui);
         match app.tab {
             Tab::Scripts => crate::tabs::scripts::scripts_ui(app, ui),

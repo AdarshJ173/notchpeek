@@ -17,6 +17,11 @@ pub fn scripts_ui(app: &mut StudioApp, ui: &mut egui::Ui) {
             );
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
+                if app.scripts.is_empty() {
+                    ui.small("No scripts yet — + New Script.");
+                } else if app.filtered_scripts().is_empty() {
+                    ui.small("No matches.");
+                }
                 let mut select: Option<String> = None;
                 for s in app.filtered_scripts() {
                     let loaded = app.loaded_id.as_deref() == Some(s.id.as_str());

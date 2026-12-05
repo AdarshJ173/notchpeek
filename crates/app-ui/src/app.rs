@@ -1146,6 +1146,19 @@ impl StudioApp {
 
     // -- shortcuts ----------------------------------------------------------
 
+    /// Shortcut dispatch (Space pause/resume, Up/Down speed nudge, Esc
+    /// abort/close per spec). The windowed loop feeds real winit events here
+    /// via the egui input pass below; tests drive it with synthetic keys.
+    pub fn handle_key(&mut self, key: egui::Key) {
+        match key {
+            egui::Key::Space => self.toggle_pause(),
+            egui::Key::ArrowUp => self.nudge_wpm(10.0),
+            egui::Key::ArrowDown => self.nudge_wpm(-10.0),
+            egui::Key::Escape => self.esc(),
+            _ => {}
+        }
+    }
+
     pub fn toggle_pause(&mut self) {
         if let RecState::Recording { paused, lane, .. } = &mut self.rec {
             let next = !*paused;
@@ -1189,6 +1202,32 @@ impl StudioApp {
     }
 }
 
+
+/// Top tab strip (tabs + theme toggle + model drawer + notch backend +
+/// wordmark). Shared by the windowed Runner and the --screenshot renders so
+/// the screenshots show exactly what the window shows.
+pub fn top_bar_ui(app: &mut StudioApp, ui: &mut egui::Ui) {
+    egui::Panel::top("tabs").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut app.tab, Tab::Scripts, "Scripts");
+            ui.selectable_value(&mut app.tab, Tab::Studio, "Camera Studio");
+            ui.separator();
+            let dark_label = if app.dark { "Light" } else { "Dark" };
+            if ui.button(dark_label).clicked() {
+                app.dark = !app.dark;
+            }
+            if ui.button("Model Manager…").clicked() {
+                app.show_models = true;
+            }
+            if !app.notch_backend.is_empty() {
+                ui.small(format!("notch: {}", app.notch_backend));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.small(egui::RichText::new("LENSPEAK").monospace().strong());
+            });
+        });
+    });
+}
 
 fn stage_label(ev: &ProgressEvent) -> String {
     // ProgressEvent.stage_name looks like "1/5 denoise" / "audio" / "mux".
@@ -1374,26 +1413,7 @@ impl Runner {
         let ctx = self.ctx.clone();
         crate::theme::apply(&ctx, app.dark);
         let mut full_output = ctx.run_ui(raw_input, |ui| {
-            egui::Panel::top("tabs").show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut app.tab, Tab::Scripts, "Scripts");
-                    ui.selectable_value(&mut app.tab, Tab::Studio, "Camera Studio");
-                    ui.separator();
-                    let dark_label = if app.dark { "Light" } else { "Dark" };
-                    if ui.button(dark_label).clicked() {
-                        app.dark = !app.dark;
-                    }
-                    if ui.button("Model Manager…").clicked() {
-                        app.show_models = true;
-                    }
-                    if !app.notch_backend.is_empty() {
-                        ui.small(format!("notch: {}", app.notch_backend));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.small(egui::RichText::new("LENSPEAK").monospace().strong());
-                    });
-                });
-            });
+            crate::app::top_bar_ui(app, ui);
             // Bottom transport BEFORE the tab's central panel: side
             // panels first, central last (egui layout rule).
             crate::transport::transport_ui(app, ui);
@@ -1417,20 +1437,22 @@ impl Runner {
             }
             // Shortcuts (never while typing).
             if !ui.ctx().egui_wants_keyboard_input() {
+                let mut keys = Vec::new();
                 ui.ctx().input(|i| {
-                    if i.key_pressed(egui::Key::Space) {
-                        app.toggle_pause();
-                    }
-                    if i.key_pressed(egui::Key::ArrowUp) {
-                        app.nudge_wpm(10.0);
-                    }
-                    if i.key_pressed(egui::Key::ArrowDown) {
-                        app.nudge_wpm(-10.0);
-                    }
-                    if i.key_pressed(egui::Key::Escape) {
-                        app.esc();
+                    for key in [
+                        egui::Key::Space,
+                        egui::Key::ArrowUp,
+                        egui::Key::ArrowDown,
+                        egui::Key::Escape,
+                    ] {
+                        if i.key_pressed(key) {
+                            keys.push(key);
+                        }
                     }
                 });
+                for key in keys {
+                    app.handle_key(key);
+                }
             }
         });
         state.handle_platform_output(window, full_output.platform_output);
@@ -1554,4 +1576,39 @@ pub fn run() {
     let event_loop = winit::event_loop::EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     event_loop.run_app(&mut runner).expect("event loop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Synthetic-key drive of the shortcut dispatcher: Up/Down nudge the
+    /// configured WPM by ±10 without touching hardware or windows.
+    #[test]
+    fn shortcuts_nudge_speed_without_recording() {
+        let mut app = StudioApp::new();
+        let before = app.config.notch.manual_wpm;
+        app.handle_key(egui::Key::ArrowUp);
+        assert!(
+            (app.config.notch.manual_wpm - before - 10.0).abs() < f32::EPSILON,
+            "Up should add 10 WPM"
+        );
+        app.handle_key(egui::Key::ArrowDown);
+        assert!(
+            (app.config.notch.manual_wpm - before).abs() < f32::EPSILON,
+            "Down should undo the nudge"
+        );
+    }
+
+    /// Space (pause) and Esc (abort/close) are safe no-ops when idle: no
+    /// lane exists and no notch window is spawned by the dispatcher.
+    #[test]
+    fn esc_and_space_are_noops_when_idle() {
+        let mut app = StudioApp::new();
+        app.handle_key(egui::Key::Space);
+        assert!(matches!(app.rec, RecState::Idle));
+        app.handle_key(egui::Key::Escape);
+        assert!(matches!(app.rec, RecState::Idle));
+        assert!(app.notch.is_none());
+    }
 }
