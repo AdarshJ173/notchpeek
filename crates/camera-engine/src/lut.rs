@@ -169,11 +169,14 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
             return sign; // flush to zero
         }
         // Subnormal: add hidden leading 1, shift into 10-bit mantissa.
-        let shifted = (mant | 0x80_00_00) >> (14 - e as u32);
+        // `e` is in [-10, 0] here, so the shift is in [14, 24]: compute it
+        // in i32 first — `14 - e as u32` would wrap for negative `e`.
+        let shift = (14 - e) as u32;
+        let shifted = (mant | 0x80_00_00) >> shift;
         // Round to nearest even on the dropped bits.
-        let drop_mask = (1u32 << (14 - e as u32)) - 1;
+        let drop_mask = (1u32 << shift) - 1;
         let dropped = mant & drop_mask;
-        let half = (14 - e as u32).saturating_sub(1);
+        let half = shift.saturating_sub(1);
         let round = u32::from(dropped > (1u32 << half) || (dropped == (1u32 << half) && shifted & 1 == 1));
         return sign | ((shifted + round) as u16 & 0x3ff);
     }
@@ -265,6 +268,23 @@ mod tests {
         // Saturates instead of producing inf trap values.
         assert_eq!(f32_to_f16_bits(1e10), 0x7bff);
         assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7bff);
+    }
+
+    #[test]
+    fn f16_subnormals_do_not_panic_and_stay_tiny() {
+        // Regression: the subnormal path computed `14 - e as u32`, which
+        // wrapped for negative `e` and panicked in debug (killed the studio
+        // on real graded LUTs, whose near-black texels are f16-subnormal).
+        for &v in &[1e-5f32, 3e-6, 1e-6, 5e-7, 1e-7, 5.96e-8] {
+            let half = f32_to_f16_bits(v);
+            let back = half_to_f32_ref(half);
+            assert!(back >= 0.0 && back < 2e-5, "{v} -> {half:#x} -> {back}");
+        }
+        // Just below the smallest normal: must be subnormal, not zero.
+        assert_ne!(f32_to_f16_bits(5e-5), 0x0000);
+        // Far below range flushes to signed zero.
+        assert_eq!(f32_to_f16_bits(1e-12), 0x0000);
+        assert_eq!(f32_to_f16_bits(-1e-12), 0x8000);
     }
 
     #[test]
