@@ -494,6 +494,52 @@ mod tests {
     }
 
     #[test]
+    fn stable_garbled_partials_never_advance_the_cursor() {
+        use crate::asr::StableTokenFilter;
+        let mut f = StableTokenFilter::new();
+        let mut d = ScrollDriver::new(
+            Script::from_text("the quick brown fox jumped over", 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        // Confirm "the quick" through agreeing partials.
+        for p in [&["the"][..], &["the", "quick"], &["the", "quick", "brown"]] {
+            let toks: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+            let stable = f.push(&toks, 0.8, false);
+            d.update(0.2, 0.9, true, &stable);
+        }
+        assert_eq!(d.confirmed_cursor(), 2);
+        // Garbled storm: low-confidence junk (dropped), a high-confidence
+        // revision where only the genuinely repeated "brown" is stable
+        // (it was spoken, so confirming it is correct), and a phrase-final
+        // flush of non-script words (held by the aligner).
+        let storms: &[(&[&str], f32, bool, usize)] = &[
+            (&["zzz"], 0.1, false, 2),
+            (&["the", "quack", "brown", "frobnicate"], 0.8, false, 3),
+            (&["xyzzy", "plugh"], 0.85, true, 3),
+        ];
+        for (words, conf, is_final, expect) in storms {
+            let toks: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+            let stable = f.push(&toks, *conf, *is_final);
+            d.update(0.2, 0.9, true, &stable);
+            assert_eq!(d.confirmed_cursor(), *expect, "garbage must hold: {words:?}");
+        }
+        // Display lead stays bounded through the storm.
+        assert!(d.word_index() <= 4, "display lead caps at +1");
+        // Recovery: agreeing partials advance the cursor again.
+        for p in [
+            &["the", "quick", "brown", "fox", "jumped"][..],
+            &["quick", "brown", "fox", "jumped", "over"][..],
+        ] {
+            let toks: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+            let stable = f.push(&toks, 0.85, false);
+            d.update(0.2, 0.9, true, &stable);
+        }
+        assert_eq!(d.confirmed_cursor(), 5);
+    }
+
+    #[test]
     fn pace_estimator_learns_from_confirmed_advances() {
         let mut e = PaceEstimator::new(145.0);
         assert_eq!(e.wpm(), 145.0);
