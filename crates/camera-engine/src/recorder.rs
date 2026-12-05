@@ -874,6 +874,10 @@ fn run_writer(
             if let Ok(stream) = audio_rx_conn.try_recv() {
                 // Flush everything buffered while ffmpeg was probing video.
                 let mut stream = stream;
+                // Bound every socket write: a ffmpeg that stops reading
+                // must surface as an error via finalize, never hang the
+                // writer (and with it, stop()) forever.
+                stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
                 let mut failed = false;
                 while let Some(chunk) = pending.pop_front() {
                     if !write_pcm(&mut stream, &chunk, &mut audio_samples) {
@@ -984,86 +988,126 @@ fn run_writer(
 
     // Finalize: pad the shorter stream so both match with no truncation.
     // All math uses ACTUAL flushed frames, so staged drops can never desync.
-    // Bounded: if ffmpeg stops consuming mid-finalize, give up after the
-    // deadline and EOF anyway (finalize_child then kills + reports stderr).
+    //
+    // Deadlock discipline: ffmpeg interleaves by timestamp and may park its
+    // reader on EITHER input while the other has data waiting. Padding one
+    // stream to completion first wedges exactly then — the pipe/socket
+    // fills, writes stall, EOFs never happen, and the writer spins until
+    // killed. Padding therefore alternates one video dup with a short audio
+    // silence chunk so both of ffmpeg's readers stay fed. Every wait is
+    // deadline-bounded and ffmpeg liveness is checked each round: a wedged
+    // ffmpeg breaks out to EOF + finalize_child (which reports the stderr
+    // tail) instead of hanging stop().
     let finalize_deadline = Instant::now() + Duration::from_secs(20);
-    let mut extra_video_dups = 0u64;
-    let mut silence_padded = 0u64;
     let rate = u64::from(audio.sample_rate.max(1));
     let channels = u64::from(audio.channels.max(1));
     let audio_ms = audio_samples * 1000 / (rate * channels);
     let video_ms = flushed_frames * 1000 / u64::from(video.fps.max(1));
     eprintln!("recorder finalize: video={video_ms}ms ({flushed_frames} frames) audio={audio_ms}ms");
-    if audio_ms > video_ms {
+    let mut video_dups_left = if audio_ms > video_ms {
         let target = audio_ms * u64::from(video.fps.max(1)) / 1000;
-        extra_video_dups = target.saturating_sub(flushed_frames);
-        eprintln!("recorder finalize: padding {extra_video_dups} video dups");
-        if let Some(prev) = last_complete_frame.as_ref().or(last_frame.as_ref()) {
-            'dups: for _ in 0..extra_video_dups {
-                // Best effort blocking write; EOF follows immediately.
+        let dups = target.saturating_sub(flushed_frames);
+        eprintln!("recorder finalize: padding {dups} video dups (interleaved)");
+        if last_complete_frame.as_ref().or(last_frame.as_ref()).is_none() {
+            0
+        } else {
+            dups
+        }
+    } else {
+        0
+    };
+    let mut silence_left = if video_ms > audio_ms {
+        let target_samples = flushed_frames * rate * channels / u64::from(video.fps.max(1));
+        let pad = target_samples.saturating_sub(audio_samples);
+        eprintln!("recorder finalize: padding {pad} silence samples (interleaved)");
+        pad
+    } else {
+        0
+    };
+    // Silence padding needs a live audio socket; without one (ffmpeg died
+    // early, connection never picked up) skip it — finalize reports.
+    if silence_left > 0 && audio_stream.is_none() {
+        eprintln!("recorder finalize: no audio socket, skipping silence pad");
+        silence_left = 0;
+    }
+    let pad_frame: Option<&Vec<u8>> = last_complete_frame.as_ref().or(last_frame.as_ref());
+    if video_dups_left > 0 && pad_frame.is_none() {
+        video_dups_left = 0;
+    }
+    let mut extra_video_dups = 0u64;
+    let mut silence_padded = 0u64;
+    let zeros = vec![0i16; 9600 * channels as usize]; // 0.2 s per round
+    let mut dup_off = 0usize; // resume offset for a WouldBlock-stalled dup
+    while (video_dups_left > 0 || silence_left > 0) && Instant::now() < finalize_deadline {
+        // ffmpeg died mid-padding: stop feeding, let finalize report it.
+        if child.try_wait().map(|o| o.is_some()).unwrap_or(true) {
+            eprintln!("recorder finalize: child died during pad");
+            break;
+        }
+        let mut progressed = false;
+        if video_dups_left > 0 {
+            if let Some(prev) = pad_frame {
                 use std::io::Write as _;
-                let mut off = 0;
-                while off < prev.len() {
-                    if Instant::now() > finalize_deadline {
-                        eprintln!("recorder finalize: dup-pad deadline hit");
-                        break 'dups;
-                    }
-                    match stdin.write(&prev[off..]) {
-                        Ok(0) => break 'dups, // pipe closed: child gone
-                        Ok(n) => off += n,
+                // One bounded pass per round; the offset persists so a
+                // WouldBlock stall resumes mid-frame instead of corrupting.
+                let mut spins = 0;
+                while dup_off < prev.len() && spins < 64 {
+                    spins += 1;
+                    match stdin.write(&prev[dup_off..]) {
+                        Ok(0) => {
+                            video_dups_left = 0;
+                            silence_left = 0;
+                            break;
+                        }
+                        Ok(n) => {
+                            dup_off += n;
+                            progressed = true;
+                        }
                         Err(e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
                                 || e.kind() == std::io::ErrorKind::Interrupted =>
                         {
-                            std::thread::sleep(Duration::from_millis(2));
+                            break;
                         }
-                        Err(_) => break 'dups,
+                        Err(_) => {
+                            video_dups_left = 0;
+                            silence_left = 0;
+                            break;
+                        }
                     }
                 }
+                if dup_off == prev.len() {
+                    dup_off = 0;
+                    video_dups_left -= 1;
+                    extra_video_dups += 1;
+                    progressed = true;
+                }
+            } else {
+                video_dups_left = 0;
             }
         }
-    } else if video_ms > audio_ms {
-        let target_samples = flushed_frames * rate * channels / u64::from(video.fps.max(1));
-        let mut pad = target_samples.saturating_sub(audio_samples);
-        // Silence pad needs a live audio socket; without it (ffmpeg died
-        // early) finalize reports the failure instead of hanging.
-        if let Some(stream) = audio_stream.as_mut() {
-            let _ = stream.set_nonblocking(true);
-            let zeros = vec![0i16; 48_000 * channels as usize];
-            eprintln!("recorder finalize: padding {} silence samples", pad);
-            let mut zbytes = Vec::with_capacity(zeros.len() * 2);
-            for s in &zeros {
-                zbytes.extend_from_slice(&s.to_le_bytes());
+        if silence_left > 0 {
+            if let Some(stream) = audio_stream.as_mut() {
+                let n = silence_left.min(zeros.len() as u64) as usize;
+                if write_pcm(stream, &zeros[..n], &mut audio_samples) {
+                    silence_left -= n as u64;
+                    silence_padded += n as u64;
+                    progressed = true;
+                } else {
+                    eprintln!("recorder finalize: audio socket dead during pad");
+                    silence_left = 0;
+                }
+            } else {
+                silence_left = 0;
             }
-            while pad > 0 {
-                if Instant::now() > finalize_deadline {
-                    eprintln!("recorder finalize: silence-pad deadline hit");
-                    break;
-                }
-                if child.try_wait().map(|o| o.is_some()).unwrap_or(true) {
-                    eprintln!("recorder finalize: child died during silence pad");
-                    break;
-                }
-                use std::io::Write as _;
-                let n = pad.min(zeros.len() as u64) as usize;
-                match stream.write(&zbytes[..n * 2]) {
-                    Ok(0) => break,
-                    Ok(m) => {
-                        debug_assert!(m % 2 == 0);
-                        let got = m as u64 / 2;
-                        audio_samples += got;
-                        silence_padded += got;
-                        pad -= got;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            let _ = stream.set_nonblocking(false);
         }
+        if !progressed {
+            // Neither reader is accepting: brief backoff, deadline bounds it.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if video_dups_left > 0 || silence_left > 0 {
+        eprintln!("recorder finalize: pad deadline hit, EOFing anyway");
     }
 
     // Restore blocking mode before EOF so close semantics are normal.
