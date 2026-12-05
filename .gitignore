@@ -1,4 +1,7 @@
 target/
 *.mp4
 *.onnx
+# Tokenizers and audio fixtures live beside the models, never in git.
+tokenizer*.json
+*.wav
 .DS_Store
