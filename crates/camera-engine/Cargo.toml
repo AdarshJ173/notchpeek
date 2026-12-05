@@ -6,9 +6,17 @@ edition = "2021"
 [dependencies]
 core-state.workspace = true
 wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+naga.workspace = true
 nokhwa.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+zune-jpeg = "0.5"
+half = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 v4l.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"

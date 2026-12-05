@@ -466,10 +466,16 @@ version = "0.1.0"
 dependencies = [
  "core-state",
  "crossbeam-channel",
+ "egui",
+ "egui-wgpu",
+ "half",
+ "naga",
  "nokhwa",
  "parking_lot 0.13.0",
+ "pollster",
  "v4l",
  "wgpu",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3219,6 +3225,12 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.101.0",
 ]
+
+[[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "polycool"
