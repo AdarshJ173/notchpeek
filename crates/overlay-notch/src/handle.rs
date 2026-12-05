@@ -12,7 +12,7 @@ use core_state::EventBus;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::engine::{EngineEvent, NotchEngine, NotchRuntimeConfig};
-use crate::windowing::{WindowCommand, WindowingBackend, resolve_backend};
+use crate::windowing::{WakeSlot, WindowCommand, WindowingBackend, resolve_backend};
 
 /// Commands accepted by the notch thread.
 #[derive(Debug, Clone)]
@@ -55,6 +55,7 @@ impl From<EngineEvent> for NotchEvent {
 
 pub struct NotchHandle {
     cmd_tx: Sender<WindowCommand>,
+    wake: WakeSlot,
     event_rx: Receiver<NotchEvent>,
     thread: Option<JoinHandle<LayerOutcome>>,
     backend: WindowingBackend,
@@ -74,6 +75,9 @@ impl NotchHandle {
         let (cmd_tx, cmd_rx) = bounded::<WindowCommand>(64);
         let (runner_tx, runner_rx) = crossbeam_channel::unbounded::<EngineEvent>();
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<NotchEvent>();
+        let wake: WakeSlot = Default::default();
+        let wake_thread = wake.clone();
+        let wake_handle = wake.clone();
         let bus_tx = bus.sender();
         // Forwarder: runner events → shared bus + public receiver.
         std::thread::Builder::new()
@@ -109,6 +113,7 @@ impl NotchHandle {
                                 engine2,
                                 cmd_rx_fb,
                                 runner_tx_fb,
+                                wake_thread,
                             );
                         }
                     }
@@ -119,23 +124,27 @@ impl NotchHandle {
                             engine2,
                             cmd_rx,
                             runner_tx,
+                            wake_thread,
                         );
                     }
                     WindowingBackend::FallbackWinit => {
-                        crate::windowing::run_fallback_window(engine, cmd_rx, runner_tx);
+                        crate::windowing::run_fallback_window(engine, cmd_rx, runner_tx, wake_thread);
                     }
                 }
                 LayerOutcome::Done
             })
             .expect("notch window thread");
-        Self { cmd_tx, event_rx, thread: Some(thread), backend }
+        Self { cmd_tx, wake: wake_handle, event_rx, thread: Some(thread), backend }
     }
 
     /// Send a command (non-blocking unless the 64-slot buffer is full, in
     /// which case this blocks briefly — backpressure by design). Returns
-    /// false when the notch thread is gone.
+    /// false when the notch thread is gone. Every send also pokes the event
+    /// loop awake so commands sent while idle are drained promptly.
     pub fn send(&self, cmd: NotchCommand) -> bool {
-        self.cmd_tx.send(WindowCommand::Engine(cmd)).is_ok()
+        let ok = self.cmd_tx.send(WindowCommand::Engine(cmd)).is_ok();
+        self.poke();
+        ok
     }
 
     pub fn load_script(&self, lines: Vec<String>) -> bool {
@@ -186,8 +195,15 @@ impl NotchHandle {
     /// Ask the notch thread to stop and wait for it.
     pub fn shutdown(mut self) {
         let _ = self.cmd_tx.send(WindowCommand::Stop);
+        self.poke();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+
+    fn poke(&self) {
+        if let Some(proxy) = self.wake.lock().as_ref() {
+            let _ = proxy.send_event(());
         }
     }
 }
@@ -195,6 +211,7 @@ impl NotchHandle {
 impl Drop for NotchHandle {
     fn drop(&mut self) {
         let _ = self.cmd_tx.send(WindowCommand::Stop);
+        self.poke();
         // Don't join in Drop (may run on the window thread itself in tests);
         // `shutdown()` joins explicitly.
     }

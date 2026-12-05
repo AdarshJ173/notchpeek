@@ -22,7 +22,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, MouseButton, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy},
     window::{Window, WindowAttributes, WindowLevel},
 };
 
@@ -210,6 +210,13 @@ pub enum WindowCommand {
     Stop,
 }
 
+/// Cross-thread wake slot: the window thread publishes its
+/// [`EventLoopProxy`] here on `resumed`; [`NotchHandle`](crate::NotchHandle)
+/// pokes it after every queued command so a `ControlFlow::Wait` loop wakes up
+/// and drains. Without this, commands sent while idle would stall until the
+/// next OS event.
+pub type WakeSlot = std::sync::Arc<parking_lot::Mutex<Option<EventLoopProxy<()>>>>;
+
 /// Run the frameless transparent always-on-top fallback window on the current
 /// thread until [`WindowCommand::Stop`] or window close. All engine events are
 /// forwarded to `events`. Returns the exit reason.
@@ -217,6 +224,7 @@ pub fn run_fallback_window(
     engine: NotchEngine,
     commands: Receiver<WindowCommand>,
     events: Sender<EngineEvent>,
+    wake: WakeSlot,
 ) -> FallbackExit {
     // The notch runs on its own spawned thread, so opt out of winit's
     // main-thread requirement (safe here: no other thread touches the loop).
@@ -236,9 +244,12 @@ pub fn run_fallback_window(
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let event_loop = match EventLoop::new() {
-        Ok(el) => el,
-        Err(e) => return FallbackExit::EventLoopUnavailable(e.to_string()),
+    let event_loop = {
+        use winit::event_loop::EventLoop;
+        match EventLoop::new() {
+            Ok(el) => el,
+            Err(e) => return FallbackExit::EventLoopUnavailable(e.to_string()),
+        }
     };
     let mut app = FallbackApp {
         engine,
@@ -249,6 +260,9 @@ pub fn run_fallback_window(
         last_frame: Instant::now(),
         cursor: None,
     };
+    // Publish the wake proxy before the loop starts: sends from this point on
+    // wake the event loop via `EventLoopProxy::send_event(())`.
+    *wake.lock() = Some(event_loop.create_proxy());
     // `run_app` returns `Result`; a closed event loop just ends the run.
     match event_loop.run_app(&mut app) {
         Ok(()) => app.exit_reason(),
@@ -430,7 +444,11 @@ impl FallbackApp {
             gfx.pill.draw(&mut pass);
             let _ = gfx.text.render(&mut pass);
         }
+        let shot = prepare_capture(gfx, &frame, &mut encoder);
         present_frame(&gfx.queue, frame, encoder);
+        if let Some(cap) = shot {
+            finish_capture(&gfx.device, cap);
+        }
     }
 }
 
@@ -441,7 +459,7 @@ fn surface_config(
     height: u32,
 ) -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         format,
         color_space: wgpu::SurfaceColorSpace::default(),
         width: width.max(1),
@@ -451,6 +469,90 @@ fn surface_config(
         desired_maximum_frame_latency: 2,
         view_formats: vec![],
     }
+}
+
+/// One-shot frame capture for verification: when the owner sets
+/// `LENSPEAK_NOTCH_SHOT=/path.ppm`, the next presented frame is also written
+/// out as a binary PPM (BGR→RGB). Used by the demo to prove real pixels; the
+/// variable is cleared after one capture so steady-state rendering is
+/// unaffected. The copy is encoded into the frame's own encoder (after the
+/// render pass); [`finish_capture`] runs after submit+present.
+fn prepare_capture(
+    gfx: &GpuState,
+    frame: &wgpu::SurfaceTexture,
+    encoder: &mut wgpu::CommandEncoder,
+) -> Option<PendingCapture> {
+    let path = std::env::var("LENSPEAK_NOTCH_SHOT").ok()?;
+    std::env::remove_var("LENSPEAK_NOTCH_SHOT");
+    let (w, h) = (gfx.width.max(1), gfx.height.max(1));
+    let padded = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buf = gfx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("notch shot"),
+        size: (padded * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &frame.texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    Some(PendingCapture { buf, path, width: w, height: h, padded })
+}
+
+struct PendingCapture {
+    buf: wgpu::Buffer,
+    path: String,
+    width: u32,
+    height: u32,
+    padded: u32,
+}
+
+fn finish_capture(device: &wgpu::Device, cap: PendingCapture) {
+    let slice = cap.buf.slice(..);
+    let mapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mapped2 = mapped.clone();
+    slice.map_async(wgpu::MapMode::Read, move |_| {
+        mapped2.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let mut spins = 0;
+    while !mapped.load(std::sync::atomic::Ordering::SeqCst) && spins < 10_000 {
+        device.poll(wgpu::PollType::Poll).ok();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+        spins += 1;
+    }
+    if !mapped.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Ok(view) = slice.get_mapped_range() else {
+        return;
+    };
+    let data = view.to_vec();
+    drop(view);
+    cap.buf.unmap();
+    // BGRA → PPM RGB, dropping row padding.
+    let mut ppm = format!("P6\n{} {}\n255\n", cap.width, cap.height).into_bytes();
+    for y in 0..cap.height {
+        let row = (y * cap.padded) as usize;
+        for x in 0..cap.width {
+            let i = row + (x * 4) as usize;
+            ppm.extend_from_slice(&[data[i + 2], data[i + 1], data[i]]);
+        }
+    }
+    let _ = std::fs::write(&cap.path, ppm);
 }
 
 impl ApplicationHandler for FallbackApp {
