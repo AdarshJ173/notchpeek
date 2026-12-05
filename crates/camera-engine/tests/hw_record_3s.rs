@@ -273,8 +273,9 @@ fn hw_record_3s_webcam_and_ffprobe() {
         "video {dv:.3}s drifted from wall {wall_s:.3}s"
     );
     eprintln!(
-        "capture stats: pushed={frames} dup={} late={} staged_dropped={}",
-        stats.duplicated_frames, stats.late_frames_dropped, stats.staged_frames_dropped,
+        "capture stats: pushed={frames} written={} dup={} late={} staged_dropped={} audio_samp={} silence={}",
+        stats.frames_written, stats.duplicated_frames, stats.late_frames_dropped, stats.staged_frames_dropped,
+        stats.audio_samples_written, stats.audio_silence_padded,
     );
     let _ = std::fs::remove_file(&out);
 }
