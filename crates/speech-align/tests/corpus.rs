@@ -102,7 +102,7 @@ fn corpus() -> (String, Vec<Sentence>) {
         });
     }
     push_para(&mut body, &mut sentences, &mut next_idx, p3);
-    assert!(next_idx >= 145 && next_idx <= 155, "script words: {next_idx}");
+    assert!((145..=155).contains(&next_idx), "script words: {next_idx}");
     (body, sentences)
 }
 
@@ -177,10 +177,9 @@ fn synth_sentence(workdir: &Path, idx: usize, text: &str, speed: u32) -> Option<
 /// Build the corpus mix + word-level ground truth.
 /// Returns (audio, word_times, script_len) where word_times holds
 /// (sample, script_idx) per spoken script word in spoken order.
-fn build_corpus(
-    workdir: &Path,
-    sentences: &[Sentence],
-) -> Option<(Vec<f32>, Vec<(u32, usize)>, usize)> {
+type Corpus = (Vec<f32>, Vec<(u32, usize)>, usize);
+
+fn build_corpus(workdir: &Path, sentences: &[Sentence]) -> Option<Corpus> {
     const PARA_GAP: usize = 24_000; // 1.5 s between paragraphs/ad-libs
     const SENT_GAP: usize = 3_200; // 0.2 s between sentences
     let mut audio: Vec<f32> = Vec::new();
@@ -193,7 +192,7 @@ fn build_corpus(
         if !para_break {
             audio.extend(vec![0.0; SENT_GAP]);
         }
-        if matches!(s.script_range, None) && s.repeat_of.is_none() {
+        if s.script_range.is_none() && s.repeat_of.is_none() {
             // Ad-lib: gap it off like a paragraph so the driver sees pauses.
             audio.extend(vec![0.0; PARA_GAP]);
         }
@@ -203,11 +202,7 @@ fn build_corpus(
         let idx_of = |i: usize| -> Option<usize> {
             if let Some(r) = &s.script_range {
                 Some(r.start + i)
-            } else if let Some(r) = &s.repeat_of {
-                Some(r.start + i)
-            } else {
-                None
-            }
+            } else { s.repeat_of.as_ref().map(|r| r.start + i) }
         };
         for (i, w) in words.iter().enumerate() {
             if let Some(si) = idx_of(i) {
@@ -325,6 +320,7 @@ fn run_once(
     let mut max_spoken = 0usize;
     let mut trace: Vec<(f32, usize, usize, usize, bool)> = Vec::new();
     let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
+    #[allow(clippy::chunks_exact_with_const_size)]
     let mut chunks = audio.chunks_exact(512);
     loop {
         let tick = std::time::Instant::now();

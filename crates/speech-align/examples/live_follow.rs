@@ -145,6 +145,7 @@ fn pump_frame(
     if let Some(cmd) =
         driver.update(VAD_FRAME_SAMPLES as f32 / 16_000.0, energy, decision.speaking, &tokens)
     {
+        let pace = driver.measured_wpm();
         let words = driver.aligner_mut().script().words();
         // Trailing context: the words just spoken (cursor = next expected).
         let start = cmd.word_index.saturating_sub(6);
@@ -155,7 +156,7 @@ fn pump_frame(
             cmd.word_index,
             total,
             decision.speaking,
-            driver.measured_wpm(),
+            pace,
             ctx
         );
     }
