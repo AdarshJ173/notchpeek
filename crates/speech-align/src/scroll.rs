@@ -61,10 +61,11 @@ const PACE_MIN_DT_SECS: f32 = 0.25;
 const PACE_MIN_WPM: f32 = 40.0;
 const PACE_MAX_WPM: f32 = 380.0;
 
-/// Consecutive confirming-less feeds (with tokens, VAD open) that declare
-/// an ad-lib stall: the speaker is talking but nothing script-like is
-/// heard, so the predictor holds instead of drifting ahead.
-const STALL_FREEZE_FEEDS: usize = 3;
+/// VAD-open seconds without any cursor advance that declare an ad-lib
+/// stall: the speaker is talking but nothing script-like is heard, so the
+/// predictor holds instead of drifting ahead. Normal speech confirms every
+/// hop or two; 1.5 s of unconfirmed speech is already unusual.
+const STALL_FREEZE_SECS: f32 = 1.5;
 
 impl PaceEstimator {
     fn new(initial_wpm: f32) -> Self {
@@ -121,10 +122,10 @@ pub struct ScrollDriver {
     wpm: f32,
     frac_pos: f32,
     estimator: PaceEstimator,
-    /// Consecutive token-feeds without any cursor advance (ad-lib stall
-    /// detector). At the threshold the predictor freezes until the next
-    /// confirmation; silence resets it.
-    stalled_feeds: usize,
+    /// VAD-open seconds accumulated without any cursor advance (ad-lib
+    /// stall detector). At the threshold the predictor freezes until the
+    /// next confirmation; silence resets it.
+    still_secs: f32,
     last_emitted: Option<(usize, bool)>,
 }
 
@@ -139,7 +140,7 @@ impl ScrollDriver {
             wpm: wpm.max(1.0),
             frac_pos: 0.0,
             estimator: PaceEstimator::new(wpm),
-            stalled_feeds: 0,
+            still_secs: 0.0,
             last_emitted: None,
         }
     }
@@ -205,9 +206,9 @@ impl ScrollDriver {
     /// the next confirmation can always land), and every feed re-anchors
     /// it: advances snap forward, snap-backs pull back, unconfirmed feeds
     /// cap the lead at one word past confirmed. Silence freezes prediction
-    /// on the next tick; so does a run of token-feeds with no confirmation
+    /// on the next tick; so does 1.5 s of speaking without any confirmation
     /// (ad-lib stall: the speaker is talking but nothing script-like is
-    /// heard).
+    /// heard — counted on every speaking tick, with or without tokens).
     pub fn update(
         &mut self,
         dt_secs: f32,
@@ -223,16 +224,17 @@ impl ScrollDriver {
         match self.mode {
             ScrollEngine::VoiceLockedAsr => {
                 self.estimator.tick(dt, speaking);
+                let stalled = self.still_secs >= STALL_FREEZE_SECS;
                 if !speaking {
-                    self.stalled_feeds = 0;
+                    self.still_secs = 0.0;
                 }
-                let stalled = self.stalled_feeds >= STALL_FREEZE_FEEDS;
                 if speaking && !stalled {
                     self.frac_pos += self.estimator.wpm() / 60.0 * dt;
                 }
+                let cursor_before_update = self.aligner.cursor();
                 // Never predict past what the aligner window can still see:
                 // the next confirmation must always be able to land.
-                let bound = (self.aligner.cursor() + WINDOW_AHEAD) as f32;
+                let bound = (cursor_before_update + WINDOW_AHEAD) as f32;
                 if self.frac_pos > bound {
                     self.frac_pos = bound;
                 }
@@ -255,21 +257,26 @@ impl ScrollDriver {
                     self.estimator.observe(before, after, decision.kind);
                     match decision.kind {
                         AlignKind::Advanced => {
-                            self.stalled_feeds = 0;
+                            self.still_secs = 0.0;
                             self.frac_pos = self.frac_pos.max(after as f32);
                         }
                         AlignKind::SnappedBack => {
-                            self.stalled_feeds = 0;
+                            self.still_secs = 0.0;
                             self.frac_pos = after as f32;
                         }
                         AlignKind::Held => {
-                            self.stalled_feeds += 1;
                             let cap = after as f32 + 1.0;
                             if self.frac_pos > cap {
                                 self.frac_pos = cap;
                             }
                         }
                     }
+                }
+                // No confirmation this tick while the speaker talks: still
+                // time accrues even with no tokens at all (empty hops during
+                // ad-libs), freezing the predictor at the threshold.
+                if speaking && self.aligner.cursor() == cursor_before_update {
+                    self.still_secs += dt;
                 }
             }
             ScrollEngine::VoiceEnergyRms => {
@@ -476,16 +483,17 @@ mod tests {
         d.update(0.016, 0.0, false, &[]);
         d.update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma"]));
         assert_eq!(d.confirmed_cursor(), 3);
-        // Two unconfirming feeds: still predicting (lead grows, capped).
+        // Unconfirmed speaking time accrues with or without tokens: after
+        // 1.5 s the predictor freezes even mid-ad-lib.
         d.update(0.5, 0.9, true, &toks(&["zebra"]));
-        d.update(0.5, 0.9, true, &toks(&["xylophone"]));
+        d.update(0.5, 0.9, true, &[]);
         let drifting = d.word_index();
         assert!(drifting > 3, "predictor runs before the stall trips");
-        // Third strike: predictor freezes. Further ad-libs hold the display.
-        d.update(0.5, 0.9, true, &toks(&["quasar"]));
+        d.update(0.5, 0.9, true, &toks(&["xylophone"]));
         let frozen = d.word_index();
+        // Further ad-libs (fed or empty) hold the display still.
         d.update(0.5, 0.9, true, &toks(&["blorpt"]));
-        d.update(0.5, 0.9, true, &toks(&["wobble"]));
+        d.update(0.5, 0.9, true, &[]);
         assert_eq!(d.word_index(), frozen, "ad-lib stall must freeze the display");
         assert_eq!(d.confirmed_cursor(), 3);
         // Real confirmation unfreezes and snaps forward.

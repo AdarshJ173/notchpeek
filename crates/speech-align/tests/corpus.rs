@@ -312,6 +312,7 @@ fn run_once(
     );
     let frame_dt = std::time::Duration::from_secs_f32(512.0 / 16_000.0);
     let mut confirmed_at = vec![f64::INFINITY; script_len];
+    let mut prev_confirmed = 0usize;
     let mut sum_conf_err = 0.0f64;
     let mut sum_disp_err = 0.0f64;
     let mut samples = 0u64;
@@ -348,6 +349,13 @@ fn run_once(
             eprintln!("worker error @ {audio_t:.1}s: {err}");
         }
         let confirmed = driver.confirmed_cursor();
+        if confirmed > prev_confirmed + 2 {
+            eprintln!(
+                "  jump @ {audio_t:5.1}s: {} -> {} on {:?}",
+                prev_confirmed, confirmed, fresh
+            );
+        }
+        prev_confirmed = confirmed;
         let shown = driver.word_index();
         let truth = true_position(word_times, (samples * 512) as u32);
         max_spoken = max_spoken.max(truth);
