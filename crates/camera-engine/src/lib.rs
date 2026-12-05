@@ -7,7 +7,9 @@
 //! device-enumeration paths for nokhwa (all platforms) and v4l (Linux).
 
 pub mod devices;
+pub mod formats;
 pub mod lut;
 
 pub use devices::{camera_count, list_cameras, open_v4l_device, preview_texture_format, preview_texture_usage};
+pub use formats::{CaptureFormat, MIN_RAW_FPS, MJPG_FOURCC, RAW_FOURCCS, enumerate_device_formats, negotiate};
 pub use lut::{max_abs_diff_from_identity, parse_cube_lut, Lut};
