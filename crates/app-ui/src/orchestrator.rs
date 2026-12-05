@@ -17,7 +17,7 @@ use std::thread::JoinHandle;
 
 use camera_engine::capture::VideoFrame;
 use camera_engine::recorder::{
-    AudioParams, RecordingStats, RunningRecorder, VideoParams, start_recording,
+    AudioParams, EncoderChoice, RecordingStats, RunningRecorder, VideoParams, start_recording,
 };
 use core_state::MediaClock;
 use core_state::config::ScrollEngine;
@@ -38,6 +38,9 @@ pub const LANE_EVENT_DEPTH: usize = 64;
 #[derive(Debug, Clone)]
 pub struct TakeParams {
     pub video: VideoParams,
+    /// Pre-probed encoder (`None` = probe inside the lane; prefer passing
+    /// the app-wide cached choice so takes start instantly).
+    pub encoder: Option<EncoderChoice>,
     pub raw_path: PathBuf,
     pub wav_path: PathBuf,
     pub script_body: String,
@@ -184,12 +187,12 @@ fn lane_main(
         let _ = event_tx.try_send(ev);
     };
 
-    // --- recorder (supervised ffmpeg child) ---
+    // --- recorder (supervised ffmpeg child; pre-probed encoder preferred) ---
     let recorder = match start_recording(
         params.raw_path.clone(),
         params.video,
         AudioParams::stereo_48k(),
-        None,
+        params.encoder.clone(),
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -678,6 +681,7 @@ mod tests {
                 height: 720,
                 fps: 30,
             },
+            encoder: None,
             raw_path: PathBuf::from("/tmp/a.mp4"),
             wav_path: PathBuf::from("/tmp/a.wav"),
             script_body: "hello world".to_string(),
@@ -686,5 +690,112 @@ mod tests {
             wpm: 145.0,
         };
         assert_eq!(p.clone().wpm, 145.0);
+    }
+
+    /// Live take-lane integration: real cpal capture + real ffmpeg recorder,
+    /// synthetic video frames. Gated on hardware: with no input device the
+    /// test reports a skip instead of failing (CI without a mic stays green).
+    #[test]
+    fn live_take_lane_records_av_to_disk() {
+        if speech_align::list_input_names().is_empty()
+            && speech_align::default_input_name().is_none()
+        {
+            eprintln!("SKIP live_take_lane_records_av_to_disk: no audio input device");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lenspeak-lane-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let params = TakeParams {
+            video: VideoParams { width: 320, height: 240, fps: 30 },
+            // Deterministic software encoder: no multi-second probe inside
+            // the timed section (the app probes once at startup instead).
+            encoder: Some(EncoderChoice::software_fallback()),
+            raw_path: dir.join("take_raw.mp4"),
+            wav_path: dir.join("take.wav"),
+            script_body: "one two three four five six seven eight".to_string(),
+            line_height_px: 30.0,
+            engine: ScrollEngine::ManualWpm,
+            wpm: 600.0,
+        };
+        let clock = Arc::new(MediaClock::new(48_000));
+        let lane = TakeLane::start(params, clock);
+        // ~2 s of synthetic gradient frames at ~30 fps.
+        let mut frame = vec![0u8; 320 * 240 * 3];
+        for (i, px) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            let v = (i % 256) as u8;
+            px[0] = v;
+            px[1] = 255 - v;
+            px[2] = 128;
+        }
+        let t0 = std::time::Instant::now();
+        let mut levels_seen = 0;
+        let mut scroll_seen = 0;
+        let mut last_report = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(12) {
+            lane.push_video(VideoFrame {
+                width: 320,
+                height: 240,
+                rgb: frame.clone(),
+                pts_us: 0,
+                seq: 0,
+            });
+            for ev in lane.events().try_iter() {
+                match ev {
+                    LaneEvent::Levels { .. } => levels_seen += 1,
+                    LaneEvent::Scroll { .. } => scroll_seen += 1,
+                    LaneEvent::TakeDone { .. } => panic!("take finished before stop"),
+                    LaneEvent::Notice(n) => eprintln!("lane notice: {n}"),
+                    LaneEvent::Error(e) => panic!("lane error: {e}"),
+                }
+            }
+            if last_report.elapsed() >= std::time::Duration::from_secs(2) {
+                last_report = std::time::Instant::now();
+                eprintln!(
+                    "lane probe: {:.0}s levels={levels_seen} scroll={scroll_seen}",
+                    t0.elapsed().as_secs_f32(),
+                );
+            }
+            if levels_seen > 0 && t0.elapsed() >= std::time::Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(33));
+        }
+        assert!(levels_seen > 0, "no level telemetry from the lane");
+        assert!(scroll_seen > 0, "no scroll telemetry from the lane");
+        lane.request_stop();
+        // Wait for the lane's own TakeDone (ffmpeg finalize ≤ 15 s).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let stats = loop {
+            let mut done = None;
+            for ev in lane.events().try_iter() {
+                match ev {
+                    LaneEvent::TakeDone { stats, .. } => {
+                        done = Some(stats);
+                        break;
+                    }
+                    LaneEvent::Error(e) => panic!("finalize error: {e}"),
+                    _ => {}
+                }
+            }
+            if let Some(s) = done {
+                break s;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("timed out waiting for TakeDone");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(stats.frames_written > 0, "ffmpeg wrote no frames: {stats:?}");
+        let raw = dir.join("take_raw.mp4");
+        let wav = dir.join("take.wav");
+        assert!(std::fs::metadata(&raw).unwrap().len() > 10_000, "raw master too small");
+        assert!(std::fs::metadata(&wav).unwrap().len() > 44, "wav missing data");
+        // The finished raw master must be a playable A/V file.
+        let (vcodec, acodec) =
+            cinema_master::pipeline::probe_streams(&raw).expect("ffprobe raw master");
+        assert!(vcodec == "h264" || vcodec == "hevc", "video codec: {vcodec}");
+        assert_eq!(acodec, "aac");
+        lane.stop();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

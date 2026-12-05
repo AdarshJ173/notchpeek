@@ -139,6 +139,9 @@ pub struct StudioApp {
     pub stopping_lane: Option<TakeLane>,
     /// Latest scroll line (1-based for display) from the take lane.
     pub take_line: usize,
+    /// Encoder probe result, filled by a background thread at startup so
+    /// takes start without a multi-second probe delay.
+    pub encoder_ready: Arc<std::sync::Mutex<Option<camera_engine::recorder::EncoderChoice>>>,
 }
 
 impl StudioApp {
@@ -154,6 +157,21 @@ impl StudioApp {
             .map(|s| (Some(s.id.clone()), s.title.clone(), s.body.clone()))
             .unwrap_or((None, "Welcome".to_string(), String::new()));
         let (dl_tx, dl_rx) = crossbeam_channel::unbounded();
+        // Probe ffmpeg encoders once, off the UI thread (takes seconds).
+        let encoder_ready: Arc<std::sync::Mutex<Option<camera_engine::recorder::EncoderChoice>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        {
+            let slot = Arc::clone(&encoder_ready);
+            std::thread::Builder::new()
+                .name("lenspeak-encoder-probe".to_string())
+                .spawn(move || {
+                    let choice = camera_engine::recorder::select_encoder();
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(choice);
+                    }
+                })
+                .ok();
+        }
         let mut app = Self {
             lut_name: config.look.lut_name.clone(),
             exposure: 1.0,
@@ -217,6 +235,7 @@ impl StudioApp {
             last_preview_t: Instant::now(),
             stopping_lane: None,
             take_line: 0,
+            encoder_ready,
         };
         app.refresh_uvc();
         app
@@ -561,6 +580,16 @@ impl StudioApp {
         }
         if newest.is_some() {
             self.frame_count += 1;
+            if std::env::var("LENSPEAK_DEBUG").is_ok() && self.frame_count % 10 == 1 {
+                let (w, h, fps) = self
+                    .cam_format
+                    .map(|f| (f.width, f.height, f.fps))
+                    .unwrap_or((0, 0, 0));
+                eprintln!(
+                    "[lenspeak] camera frame {} {w}x{h}@{fps} fps_ema={:.1}",
+                    self.frame_count, self.fps_ema,
+                );
+            }
             let now = Instant::now();
             if let Some(prev) = self.last_frame_t {
                 let dt = now.duration_since(prev).as_secs_f32();
@@ -761,12 +790,14 @@ impl StudioApp {
             }
         };
         let (raw_path, wav_path) = self.take_paths();
+        let encoder = self.encoder_ready.lock().ok().and_then(|s| s.clone());
         let params = TakeParams {
             video: VideoParams {
                 width: fmt.width,
                 height: fmt.height,
                 fps: fmt.fps.max(1),
             },
+            encoder,
             raw_path: raw_path.clone(),
             wav_path: wav_path.clone(),
             script_body: self.editor_body.clone(),
@@ -800,6 +831,17 @@ impl StudioApp {
                     master_after,
                 };
                 self.status_msg = "Finalizing take…".to_string();
+            }
+            // Cancelling during the countdown: never start the lane. The
+            // notch countdown has no remote-cancel, so hide the window and
+            // let the stray CountdownFinished fall on Idle (ignored).
+            RecState::Arming => {
+                if let Some(n) = &self.notch {
+                    if !self.calib_preview {
+                        n.hide();
+                    }
+                }
+                self.status_msg = "Countdown cancelled.".to_string();
             }
             other => self.rec = other,
         }
@@ -1331,7 +1373,7 @@ impl Runner {
         let raw_input = state.take_egui_input(window);
         let ctx = self.ctx.clone();
         crate::theme::apply(&ctx, app.dark);
-        let full_output = ctx.run_ui(raw_input, |ui| {
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
             egui::Panel::top("tabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut app.tab, Tab::Scripts, "Scripts");
@@ -1392,9 +1434,12 @@ impl Runner {
             }
         });
         state.handle_platform_output(window, full_output.platform_output);
-        for (id, deltas) in &full_output.textures_delta.set {
+        // Drain (not just inspect) the deltas: epaint debug-asserts that a
+        // dropped TexturesDelta is empty.
+        let mut textures_delta = std::mem::take(&mut full_output.textures_delta);
+        for (id, deltas) in textures_delta.set.drain() {
             for delta in deltas {
-                renderer.update_texture(device, queue, *id, delta);
+                renderer.update_texture(device, queue, id, &delta);
             }
         }
         let paint_jobs = ctx.tessellate(full_output.shapes, pixels_per_point);
@@ -1449,7 +1494,7 @@ impl Runner {
         }
         queue.submit(staging.into_iter().chain([encoder.finish()]));
         queue.present(frame);
-        for id in &full_output.textures_delta.free {
+        for id in &textures_delta.free {
             renderer.free_texture(id);
         }
         app.save_config();

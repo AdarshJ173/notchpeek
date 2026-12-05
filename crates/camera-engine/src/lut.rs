@@ -278,7 +278,7 @@ mod tests {
         for &v in &[1e-5f32, 3e-6, 1e-6, 5e-7, 1e-7, 5.96e-8] {
             let half = f32_to_f16_bits(v);
             let back = half_to_f32_ref(half);
-            assert!(back >= 0.0 && back < 2e-5, "{v} -> {half:#x} -> {back}");
+            assert!((0.0..2e-5).contains(&back), "{v} -> {half:#x} -> {back}");
         }
         // Just below the smallest normal: must be subnormal, not zero.
         assert_ne!(f32_to_f16_bits(5e-5), 0x0000);

@@ -101,7 +101,10 @@ fn smoke_inner() -> Result<String, String> {
             &input_video.to_string_lossy(),
         ],
     )?;
-    // Noisy speech-ish WAV: loud 440 Hz tone + pink noise, 48 kHz stereo.
+    // Noisy speech-ish WAV at a sane level: 220 Hz tone + pink noise,
+    // mixed dry then single-pass normalized to -20 LUFS / -2 dBTP. (A
+    // clipped/hot input would fight the mastering compressor + true-peak
+    // limiter and prove nothing.)
     run(
         "ffmpeg",
         &[
@@ -112,13 +115,13 @@ fn smoke_inner() -> Result<String, String> {
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:duration=3",
+            "sine=frequency=220:duration=3",
             "-f",
             "lavfi",
             "-i",
             "anoisesrc=color=pink:duration=3:seed=7",
             "-filter_complex",
-            "[0:a][1:a]amix=inputs=2:duration=shortest,volume=6",
+            "[0:a][1:a]amix=inputs=2:normalize=0,loudnorm=I=-20:TP=-2:LRA=7",
             "-ar",
             "48000",
             "-ac",
