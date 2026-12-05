@@ -31,13 +31,13 @@ pub fn ort_env() -> Result<ort::environment::Environment, String> {
 
 /// Provider preference order for this platform (most preferred first).
 pub fn preferred_provider_order() -> Vec<&'static str> {
-    let mut order = Vec::new();
-    #[cfg(target_os = "windows")]
-    order.push("DmlExecutionProvider");
-    #[cfg(not(target_os = "windows"))]
-    order.push("CUDAExecutionProvider");
-    order.push("CPUExecutionProvider");
-    order
+    vec![
+        #[cfg(target_os = "windows")]
+        "DmlExecutionProvider",
+        #[cfg(not(target_os = "windows"))]
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
 }
 
 /// The provider that will actually be used by [`build_session`] in this

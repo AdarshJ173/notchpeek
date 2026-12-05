@@ -17,3 +17,6 @@ hound.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+crossbeam-channel.workspace = true

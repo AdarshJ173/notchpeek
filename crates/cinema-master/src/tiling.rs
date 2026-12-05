@@ -64,7 +64,7 @@ fn edge_weight(p: u32, tile_start: u32, len: u32, img_end: u32, overlap: u32) ->
     } else {
         (tile_end.saturating_sub(p).saturating_sub(1)) as f32 / o
     };
-    left.min(right).min(1.0).max(0.0)
+    left.min(right).clamp(0.0, 1.0)
 }
 
 /// Blend one processed tile (`tile_rgb`, RGB f32, same size as `tile`)
@@ -103,7 +103,7 @@ pub fn accumulate_tile(
 
 /// Normalize an accumulator built by [`accumulate_tile`].
 pub fn normalize_acc(acc: &mut [f32], weight: &[f32], img_w: u32, img_h: u32) {
-    for (px, w) in acc.chunks_exact_mut(3).zip(weight.iter()) {
+    for (px, w) in acc.as_chunks_mut::<3>().0.iter_mut().zip(weight.iter()) {
         let w = w.max(1e-6);
         for c in px.iter_mut() {
             *c /= w;

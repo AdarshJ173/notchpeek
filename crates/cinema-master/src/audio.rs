@@ -257,30 +257,33 @@ pub fn spectral_gate(input: &[f32]) -> Vec<f32> {
     }
     // Noise floor: median of spectral neighbors (excludes the bin itself).
     let mut floor = vec![0.0f32; n_bins];
-    for b in 0..n_bins {
+    for (b, slot) in floor.iter_mut().enumerate() {
         let lo = b.saturating_sub(12);
         let hi = (b + 12).min(n_bins - 1);
-        let mut hood: Vec<f32> = (lo..=hi).filter(|q| *q != b).map(|q| mean[q]).collect();
+        let mut hood: Vec<f32> =
+            (lo..=hi).filter(|q| *q != b).map(|q| mean[q]).collect();
         hood.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        floor[b] = hood[hood.len() / 2].max(1e-9);
+        *slot = hood[hood.len() / 2].max(1e-9);
     }
     // Raw per-frame gains.
     let mut gains: Vec<Vec<f32>> = Vec::with_capacity(frames.len());
-    for fi in 0..frames.len() {
+    for mag_row in mags.iter() {
         let mut g = vec![0.0f32; n_bins];
-        for b in 0..n_bins {
-            let mag = mags[fi][b].max(1e-9);
-            g[b] = if mag > 1.5 * floor[b] {
+        for ((slot, &mag0), &fl) in
+            g.iter_mut().zip(mag_row.iter()).zip(floor.iter())
+        {
+            let mag = mag0.max(1e-9);
+            *slot = if mag > 1.5 * fl {
                 1.0 // tonal/speech content: leave alone
             } else {
-                let sub = (mag * mag - 3.0 * floor[b] * floor[b]).max(0.0).sqrt();
+                let sub = (mag * mag - 3.0 * fl * fl).max(0.0).sqrt();
                 (sub / mag).max(0.02)
             };
         }
         // 3-bin frequency smoothing against musical noise.
         let mut gs = g.clone();
-        for b in 1..n_bins - 1 {
-            gs[b] = 0.25 * g[b - 1] + 0.5 * g[b] + 0.25 * g[b + 1];
+        for (b, slot) in gs.iter_mut().enumerate().take(n_bins - 1).skip(1) {
+            *slot = 0.25 * g[b - 1] + 0.5 * g[b] + 0.25 * g[b + 1];
         }
         gains.push(gs);
     }
@@ -445,14 +448,14 @@ pub fn master_audio(
     if channels != 2 {
         return Err(format!("mastering needs stereo, got {channels} channels"));
     }
-    if input.len() % 2 != 0 {
+    if !input.len().is_multiple_of(2) {
         return Err("odd sample count for stereo input".to_string());
     }
     let frames = input.len() / 2;
     // De-interleave.
     let mut left: Vec<f32> = Vec::with_capacity(frames);
     let mut right: Vec<f32> = Vec::with_capacity(frames);
-    for pair in input.chunks_exact(2) {
+    for pair in input.as_chunks::<2>().0.iter() {
         left.push(pair[0]);
         right.push(pair[1]);
     }
@@ -746,10 +749,10 @@ mod tests {
                 for k in lo..hi {
                     let mut r = 0.0f64;
                     let mut imv = 0.0f64;
-                    for i in 0..1024 {
+                    for (i, &v) in seg.iter().enumerate() {
                         let a = 2.0 * std::f64::consts::PI * k as f64 * i as f64 / 1024.0;
-                        r += seg[i] * a.cos();
-                        imv -= seg[i] * a.sin();
+                        r += v * a.cos();
+                        imv -= v * a.sin();
                     }
                     e += r * r + imv * imv;
                 }

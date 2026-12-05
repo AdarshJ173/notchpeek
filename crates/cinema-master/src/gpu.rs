@@ -84,11 +84,385 @@ pub fn uniform_mixed(words: &[u32], values: &[f32]) -> Vec<u8> {
     out
 }
 
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_f32(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Uniform buffer for `temporal_denoise.wgsl`, field order exact.
+pub fn uniform_denoise(
+    w: u32,
+    h: u32,
+    temporal_strength: f32,
+    spatial_sigma: f32,
+    motion_sensitivity: f32,
+    low_light_boost: f32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    put_u32(&mut out, w);
+    put_u32(&mut out, h);
+    put_f32(&mut out, temporal_strength);
+    put_f32(&mut out, spatial_sigma);
+    put_f32(&mut out, motion_sensitivity);
+    put_f32(&mut out, low_light_boost);
+    put_f32(&mut out, 0.0);
+    put_f32(&mut out, 0.0);
+    out
+}
+
+/// Uniform buffer for `optical_bokeh.wgsl`, field order exact.
+pub fn uniform_bokeh(
+    w: u32,
+    h: u32,
+    focus_depth: f32,
+    focus_range: f32,
+    max_coc: f32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    put_u32(&mut out, w);
+    put_u32(&mut out, h);
+    put_f32(&mut out, focus_depth);
+    put_f32(&mut out, focus_range);
+    put_f32(&mut out, max_coc);
+    put_f32(&mut out, 0.0);
+    put_f32(&mut out, 0.0);
+    put_f32(&mut out, 0.0);
+    out
+}
+
+/// Uniform buffer for `film_finish.wgsl`, field order exact
+/// (note `frame_seed` is a u32 word between two f32s).
+pub fn uniform_finish(
+    w: u32,
+    h: u32,
+    lut_size: u32,
+    grain_amount: f32,
+    frame_seed: u32,
+    vignette: f32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    put_u32(&mut out, w);
+    put_u32(&mut out, h);
+    put_u32(&mut out, lut_size);
+    put_f32(&mut out, grain_amount);
+    put_u32(&mut out, frame_seed);
+    put_f32(&mut out, vignette);
+    put_f32(&mut out, 0.0);
+    put_f32(&mut out, 0.0);
+    out
+}
+
 fn align_up(v: u32, align: u32) -> u32 {
     v.div_ceil(align) * align
 }
 
-/// Run a cinema compute shader over RGBA8 input frames.
+/// A compiled cinema compute pass, reusable across frames: the shader
+/// module, bind-group layout, and pipeline are built ONCE, while textures,
+/// bind groups, and the readback buffer are created per `run` call (frames
+/// differ in content and sometimes in size).
+pub struct PreparedPass {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    n_inputs: u32,
+    with_extra: bool,
+}
+
+impl PreparedPass {
+    /// Compile `shader_src` for `n_inputs` read-only RGBA8 inputs
+    /// (+ output + uniform, + an extra read-only storage buffer when
+    /// `with_extra`).
+    pub fn new(
+        h: &Headless,
+        shader_src: &str,
+        n_inputs: usize,
+        with_extra: bool,
+    ) -> Result<Self, String> {
+        let device = h.device.clone();
+        let queue = h.queue.clone();
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("m5-shader"),
+            source: ShaderSource::Wgsl(shader_src.into()),
+        });
+        let n_in = n_inputs as u32;
+        let mut layout_entries: Vec<BindGroupLayoutEntry> = Vec::new();
+        for i in 0..n_in {
+            layout_entries.push(BindGroupLayoutEntry {
+                binding: i,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: BindingType::StorageTexture {
+                    access: StorageTextureAccess::ReadOnly,
+                    format: TextureFormat::Rgba8Unorm,
+                    view_dimension: TextureViewDimension::D2,
+                },
+                count: None,
+            });
+        }
+        layout_entries.push(BindGroupLayoutEntry {
+            binding: n_in,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: BindingType::StorageTexture {
+                access: StorageTextureAccess::WriteOnly,
+                format: TextureFormat::Rgba8Unorm,
+                view_dimension: TextureViewDimension::D2,
+            },
+            count: None,
+        });
+        layout_entries.push(BindGroupLayoutEntry {
+            binding: n_in + 1,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        if with_extra {
+            layout_entries.push(BindGroupLayoutEntry {
+                binding: n_in + 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("m5-layout"),
+            entries: &layout_entries,
+        });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("m5-pipe-layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("m5-pipe"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            layout,
+            n_inputs: n_in,
+            with_extra,
+        })
+    }
+
+    /// Run the pass over RGBA8 `inputs` (`width*height*4` bytes each).
+    pub fn run(
+        &self,
+        width: u32,
+        height: u32,
+        inputs: &[&[u8]],
+        uniform: &[u8],
+        extra_ro: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        assert!(width > 0 && height > 0, "empty dispatch");
+        assert_eq!(inputs.len() as u32, self.n_inputs, "input count mismatch");
+        if self.with_extra {
+            assert!(extra_ro.is_some(), "pass needs the extra storage buffer");
+        }
+        for (i, input) in inputs.iter().enumerate() {
+            assert_eq!(
+                input.len(),
+                (width * height * 4) as usize,
+                "input {i} has wrong byte length"
+            );
+        }
+        let device = &self.device;
+        let queue = &self.queue;
+
+        let tex_desc = TextureDescriptor {
+            label: Some("m5-tex"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        };
+        let mut views = Vec::with_capacity(inputs.len());
+        for input in inputs.iter() {
+            let tex = device.create_texture(&TextureDescriptor {
+                label: Some("m5-in"),
+                ..tex_desc.clone()
+            });
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                input,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            views.push(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        }
+
+        let out_tex = device.create_texture(&TextureDescriptor {
+            label: Some("m5-out"),
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC,
+            ..tex_desc.clone()
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("m5-uniform"),
+            size: uniform.len().max(16) as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniform_buf, 0, uniform);
+
+        let extra_buf = extra_ro.map(|bytes| {
+            let buf = device.create_buffer(&BufferDescriptor {
+                label: Some("m5-extra"),
+                size: bytes.len().max(16) as u64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&buf, 0, bytes);
+            buf
+        });
+
+        let n_in = self.n_inputs;
+        let mut group_entries: Vec<BindGroupEntry> = Vec::new();
+        for (i, view) in views.iter().enumerate() {
+            group_entries.push(BindGroupEntry {
+                binding: i as u32,
+                resource: BindingResource::TextureView(view),
+            });
+        }
+        group_entries.push(BindGroupEntry {
+            binding: n_in,
+            resource: BindingResource::TextureView(&out_view),
+        });
+        group_entries.push(BindGroupEntry {
+            binding: n_in + 1,
+            resource: uniform_buf.as_entire_binding(),
+        });
+        if let Some(buf) = extra_buf.as_ref() {
+            group_entries.push(BindGroupEntry {
+                binding: n_in + 2,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("m5-group"),
+            layout: &self.layout,
+            entries: &group_entries,
+        });
+
+        let padded_row = align_up(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let readback = device.create_buffer(&BufferDescriptor {
+            label: Some("m5-readback"),
+            size: (padded_row * height) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("m5-enc"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("m5-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(60)),
+            })
+            .map_err(|e| format!("device poll failed: {e:?}"))?;
+
+        let slice = readback.slice(..);
+        let (tx, rx) = channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(60)),
+            })
+            .map_err(|e| format!("map poll failed: {e:?}"))?;
+        rx.recv()
+            .map_err(|e| format!("map callback lost: {e}"))?
+            .map_err(|e| format!("map_async failed: {e:?}"))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
+        let mut out = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height as usize {
+            let src_off = y * padded_row as usize;
+            let dst_off = y * width as usize * 4;
+            out[dst_off..dst_off + width as usize * 4]
+                .copy_from_slice(&mapped[src_off..src_off + width as usize * 4]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(out)
+    }
+}
+
+/// Run a cinema compute shader over RGBA8 input frames (compiles the pass
+/// fresh; for per-frame work prefer [`PreparedPass`]).
 ///
 /// * `inputs` — one RGBA8 byte buffer (`width*height*4`) per read-only input.
 /// * `uniform` — raw bytes for the trailing uniform buffer.
@@ -102,270 +476,19 @@ pub fn run_compute_rgba8(
     uniform: &[u8],
     extra_ro: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
-    assert!(width > 0 && height > 0, "empty dispatch");
-    for (i, input) in inputs.iter().enumerate() {
-        assert_eq!(
-            input.len(),
-            (width * height * 4) as usize,
-            "input {i} has wrong byte length"
-        );
-    }
-    let device = &h.device;
-    let queue = &h.queue;
-
-    let module = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("m5-test-shader"),
-        source: ShaderSource::Wgsl(shader_src.into()),
-    });
-
-    let tex_desc = TextureDescriptor {
-        label: Some("m5-test-tex"),
-        size: Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    };
-    let mut views = Vec::with_capacity(inputs.len());
-    for (i, input) in inputs.iter().enumerate() {
-        let tex = device.create_texture(&TextureDescriptor {
-            label: Some("m5-test-in"),
-            ..tex_desc.clone()
-        });
-        queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            input,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let _ = i;
-        views.push(tex.create_view(&wgpu::TextureViewDescriptor::default()));
-    }
-
-    let out_tex = device.create_texture(&TextureDescriptor {
-        label: Some("m5-test-out"),
-        usage: TextureUsages::STORAGE_BINDING | TextureUsages::COPY_SRC,
-        ..tex_desc.clone()
-    });
-    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-    let uniform_buf = device.create_buffer(&BufferDescriptor {
-        label: Some("m5-test-uniform"),
-        size: uniform.len().max(16) as u64,
-        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&uniform_buf, 0, uniform);
-
-    let extra_buf = extra_ro.map(|bytes| {
-        let buf = device.create_buffer(&BufferDescriptor {
-            label: Some("m5-test-extra"),
-            size: bytes.len().max(16) as u64,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&buf, 0, bytes);
-        buf
-    });
-
-    let n_in = inputs.len() as u32;
-    let mut layout_entries: Vec<BindGroupLayoutEntry> = Vec::new();
-    for i in 0..n_in {
-        layout_entries.push(BindGroupLayoutEntry {
-            binding: i,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: BindingType::StorageTexture {
-                access: StorageTextureAccess::ReadOnly,
-                format: TextureFormat::Rgba8Unorm,
-                view_dimension: TextureViewDimension::D2,
-            },
-            count: None,
-        });
-    }
-    layout_entries.push(BindGroupLayoutEntry {
-        binding: n_in,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: BindingType::StorageTexture {
-            access: StorageTextureAccess::WriteOnly,
-            format: TextureFormat::Rgba8Unorm,
-            view_dimension: TextureViewDimension::D2,
-        },
-        count: None,
-    });
-    layout_entries.push(BindGroupLayoutEntry {
-        binding: n_in + 1,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: BindingType::Buffer {
-            ty: BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    });
-    if extra_buf.is_some() {
-        layout_entries.push(BindGroupLayoutEntry {
-            binding: n_in + 2,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: BindingType::Buffer {
-                ty: BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        });
-    }
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("m5-test-layout"),
-        entries: &layout_entries,
-    });
-
-    let mut group_entries: Vec<BindGroupEntry> = Vec::new();
-    for (i, view) in views.iter().enumerate() {
-        group_entries.push(BindGroupEntry {
-            binding: i as u32,
-            resource: BindingResource::TextureView(view),
-        });
-    }
-    group_entries.push(BindGroupEntry {
-        binding: n_in,
-        resource: BindingResource::TextureView(&out_view),
-    });
-    group_entries.push(BindGroupEntry {
-        binding: n_in + 1,
-        resource: uniform_buf.as_entire_binding(),
-    });
-    if let Some(buf) = extra_buf.as_ref() {
-        group_entries.push(BindGroupEntry {
-            binding: n_in + 2,
-            resource: buf.as_entire_binding(),
-        });
-    }
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("m5-test-group"),
-        layout: &layout,
-        entries: &group_entries,
-    });
-
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("m5-test-pipe-layout"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-        label: Some("m5-test-pipe"),
-        layout: Some(&pipeline_layout),
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: PipelineCompilationOptions::default(),
-        cache: None,
-    });
-
-    let padded_row = align_up(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let readback = device.create_buffer(&BufferDescriptor {
-        label: Some("m5-test-readback"),
-        size: (padded_row * height) as u64,
-        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("m5-test-enc"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
-            label: Some("m5-test-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
-    }
-    encoder.copy_texture_to_buffer(
-        TexelCopyTextureInfo {
-            texture: &out_tex,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-            aspect: TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(height),
-            },
-        },
-        Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit(Some(encoder.finish()));
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(60)),
-        })
-        .map_err(|e| format!("device poll failed: {e:?}"))?;
-
-    let slice = readback.slice(..);
-    let (tx, rx) = channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    device
-        .poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(60)),
-        })
-        .map_err(|e| format!("map poll failed: {e:?}"))?;
-    rx.recv()
-        .map_err(|e| format!("map callback lost: {e}"))?
-        .map_err(|e| format!("map_async failed: {e:?}"))?;
-    let mapped = slice
-        .get_mapped_range()
-        .map_err(|e| format!("get_mapped_range failed: {e:?}"))?;
-    let mut out = vec![0u8; (width * height * 4) as usize];
-    for y in 0..height as usize {
-        let src_off = y * padded_row as usize;
-        let dst_off = y * width as usize * 4;
-        out[dst_off..dst_off + width as usize * 4]
-            .copy_from_slice(&mapped[src_off..src_off + width as usize * 4]);
-    }
-    drop(mapped);
-    readback.unmap();
-    Ok(out)
+    let pass = PreparedPass::new(h, shader_src, inputs.len(), extra_ro.is_some())?;
+    pass.run(width, height, inputs, uniform, extra_ro)
 }
 
 /// Mean luma of an RGBA8 frame (Rec.709). The pipeline uses this for the
 /// low-light gate (Zero-DCE++ would run when mean luma < 0.35).
 pub fn mean_luma_rgba8(pixels: &[u8]) -> f32 {
-    assert!(pixels.len() % 4 == 0, "not RGBA8");
+    assert!(pixels.len().is_multiple_of(4), "not RGBA8");
     if pixels.is_empty() {
         return 0.0;
     }
     let mut sum = 0.0f64;
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0.iter() {
         sum += 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1])
             + 0.0722 * f64::from(px[2]);
     }
@@ -378,7 +501,7 @@ pub fn residual_variance(a: &[u8], b: &[u8]) -> f32 {
     let n = a.len() / 4;
     let mut sum = 0.0f64;
     let mut sum2 = 0.0f64;
-    for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
         let la = 0.2126 * f64::from(pa[0]) + 0.7152 * f64::from(pa[1])
             + 0.0722 * f64::from(pa[2]);
         let lb = 0.2126 * f64::from(pb[0]) + 0.7152 * f64::from(pb[1])
@@ -471,11 +594,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Noisy current frame (sigma ~ 18/255), previous = clean (no motion).
         let mut rng = Lcg(0xD9E);
         let mut noisy = Vec::with_capacity(clean.len());
-        for px in clean.chunks_exact(4) {
+        for px in clean.as_chunks::<4>().0.iter() {
             let n = (rng.next_gauss() * 18.0).round() as i32;
-            for c in 0..3 {
-                noisy.push((i32::from(px[c]) + n).clamp(0, 255) as u8);
-            }
+            noisy.extend(
+                px.iter()
+                    .take(3)
+                    .map(|v| (i32::from(*v) + n).clamp(0, 255) as u8),
+            );
             noisy.push(255);
         }
 
@@ -514,7 +639,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             "denoiser blurred the step edge away (contrast {step:.3})"
         );
         // Alpha untouched.
-        assert!(out.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(out.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]
@@ -525,9 +650,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // High-frequency color noise everywhere.
         let mut rng = Lcg(0xB04E4);
         let mut color = vec![0u8; (w * hh * 4) as usize];
-        for px in color.chunks_exact_mut(4) {
-            for c in 0..3 {
-                px[c] = (rng.next_f32() * 255.0) as u8;
+        for px in color.as_chunks_mut::<4>().0.iter_mut() {
+            for slot in px.iter_mut().take(3) {
+                *slot = (rng.next_f32() * 255.0) as u8;
             }
             px[3] = 255;
         }
@@ -585,7 +710,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             "background not blurred: {bg_in:.1} -> {bg_out:.1}"
         );
         // Alpha forced to 1 everywhere.
-        assert!(out.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(out.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     /// CPU mirror of the shader's Narkowicz ACES fit (f32, same constants).
@@ -629,11 +754,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let lut = identity_lut_bytes(2);
 
         // Identity LUT + no grain/vignette must equal CPU ACES within 8-bit rounding.
-        let uniform = uniform_mixed(&[w, hh, 2], &[0.0, 7.0, 0.0, 0.0, 0.0]);
+        let uniform = uniform_finish(w, hh, 2, 0.0, 7, 0.0);
         let out = run_compute_rgba8(&h, FILM_FINISH_WGSL, w, hh, &[&color], &uniform, Some(&lut))
             .unwrap();
         let mut max_err = 0u8;
-        for (i, px) in out.chunks_exact(4).enumerate() {
+        for (i, px) in out.as_chunks::<4>().0.iter().enumerate() {
             for c in 0..3 {
                 let expect = (aces_cpu(f32::from(color[i * 4 + c]) / 255.0) * 255.0).round() as u8;
                 max_err = max_err.max(px[c].abs_diff(expect));
@@ -643,7 +768,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert!(max_err <= 2, "LUT/ACES mismatch: max err {max_err} LSB");
 
         // Determinism: identical seed -> bit-identical output with grain on.
-        let grainy = uniform_mixed(&[w, hh, 2], &[0.05, 7.0, 0.0, 0.0, 0.0]);
+        let grainy = uniform_finish(w, hh, 2, 0.05, 7, 0.0);
         let a = run_compute_rgba8(&h, FILM_FINISH_WGSL, w, hh, &[&color], &grainy, Some(&lut))
             .unwrap();
         let b = run_compute_rgba8(&h, FILM_FINISH_WGSL, w, hh, &[&color], &grainy, Some(&lut))
@@ -654,7 +779,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let diff_var = {
             let n = a.len() / 4;
             let mut s = 0.0f64;
-            for (pa, po) in a.chunks_exact(4).zip(out.chunks_exact(4)) {
+            for (pa, po) in a.as_chunks::<4>().0.iter().zip(out.as_chunks::<4>().0.iter()) {
                 let d = (f64::from(pa[0]) - f64::from(po[0])) / 255.0;
                 s += d * d;
             }
@@ -666,7 +791,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
 
         // Vignette darkens corners vs center.
-        let vig = uniform_mixed(&[w, hh, 2], &[0.0, 7.0, 1.0, 0.0, 0.0]);
+        let vig = uniform_finish(w, hh, 2, 0.0, 7, 1.0);
         let v = run_compute_rgba8(&h, FILM_FINISH_WGSL, w, hh, &[&color], &vig, Some(&lut))
             .unwrap();
         let lum = |img: &[u8], x: u32, y: u32| -> f32 {
@@ -679,7 +804,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             corner < center * 0.95,
             "vignette missing: corner {corner:.1} vs center {center:.1}"
         );
-        assert!(v.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(v.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]
@@ -690,7 +815,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert_eq!(mean_luma_rgba8(&black), 0.0);
         // Pure green ~= 0.7152.
         let mut green = vec![0u8; 4 * 4];
-        for px in green.chunks_exact_mut(4) {
+        for px in green.as_chunks_mut::<4>().0.iter_mut() {
             px[1] = 255;
             px[3] = 255;
         }

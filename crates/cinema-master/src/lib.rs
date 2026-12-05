@@ -10,6 +10,7 @@ pub mod audio;
 pub mod df3;
 pub mod face;
 pub mod gpu;
+pub mod pipeline;
 pub mod providers;
 pub mod registry;
 pub mod tiling;
@@ -21,10 +22,18 @@ pub use audio::{
     peaking_eq, rms_dbfs, spectral_gate, synthetic_noisy_speech_secs, true_peak_db,
 };
 pub use face::{EmaBox, FaceBox, MAX_FACE_BLEND, apply_face_blend, clamp_blend, feathered_ellipse_mask};
-pub use gpu::{headless, mean_luma_rgba8, residual_variance, run_compute_rgba8};
+pub use gpu::{
+    PreparedPass, headless, mean_luma_rgba8, residual_variance, run_compute_rgba8,
+    uniform_bokeh, uniform_bytes, uniform_denoise, uniform_finish, uniform_mixed,
+};
 pub use providers::{
     build_session, describe_inputs, describe_outputs, ort_env, preferred_provider_order,
     select_provider,
+};
+pub use pipeline::{
+    BokehMode, CinemaOptions, LutChoice, MasterJob, MasterReport, ProgressEvent, SuperRes,
+    ffmpeg_integrated_lufs, parse_cube_table, pick_encoder, probe_streams, probe_video,
+    read_wav_stereo_48k, write_wav_stereo_48k,
 };
 pub use tiling::{
     TILE_OVERLAP, Tile, accumulate_tile, detail_enhance, normalize_acc, plan_tiles,

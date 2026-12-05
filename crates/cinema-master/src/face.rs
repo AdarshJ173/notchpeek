@@ -119,13 +119,13 @@ pub fn apply_face_blend(
     assert_eq!(mask.len(), base.len() / 4);
     let s = clamp_blend(strength);
     for ((px, rs), m) in base
-        .chunks_exact_mut(4)
-        .zip(restored.chunks_exact(4))
+        .as_chunks_mut::<4>().0.iter_mut()
+        .zip(restored.as_chunks::<4>().0.iter())
         .zip(mask.iter())
     {
         let k = (m.clamp(0.0, 1.0) * s).min(MAX_FACE_BLEND);
-        for c in 0..3 {
-            px[c] = ((1.0 - k) * f32::from(px[c]) + k * f32::from(rs[c])).round() as u8;
+        for (d, r) in px.iter_mut().zip(rs.iter()).take(3) {
+            *d = ((1.0 - k) * f32::from(*d) + k * f32::from(*r)).round() as u8;
         }
     }
     s
@@ -191,11 +191,11 @@ mod tests {
         let used = apply_face_blend(&mut base, &restored, &mask, 1.0);
         assert_eq!(used, 0.35);
         // Full mask + full strength request == exactly 35% composite.
-        assert!(base.chunks_exact(4).all(|px| px[0] == (255.0f32 * 0.35).round() as u8));
+        assert!(base.as_chunks::<4>().0.iter().all(|px| px[0] == (255.0f32 * 0.35).round() as u8));
         // Half mask halves the effect.
         let mut base = vec![0u8; 8 * 8 * 4];
         let mask = vec![0.5f32; 8 * 8];
         apply_face_blend(&mut base, &restored, &mask, 1.0);
-        assert!(base.chunks_exact(4).all(|px| px[0] == (255.0f32 * 0.175).round() as u8));
+        assert!(base.as_chunks::<4>().0.iter().all(|px| px[0] == (255.0f32 * 0.175).round() as u8));
     }
 }
