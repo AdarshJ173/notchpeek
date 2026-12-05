@@ -151,8 +151,12 @@ fn pump_frame(
         let end = cmd.word_index.min(words.len());
         let ctx: Vec<&str> = words[start..end].iter().map(|w| w.original.as_str()).collect();
         println!(
-            "  CURSOR @ {elapsed_s:5.1}s: word {}/{} speaking={} ctx={:?}",
-            cmd.word_index, total, decision.speaking, ctx
+            "  CURSOR @ {elapsed_s:5.1}s: word {}/{} speaking={} pace={:.0}wpm ctx={:?}",
+            cmd.word_index,
+            total,
+            decision.speaking,
+            driver.measured_wpm(),
+            ctx
         );
     }
     tokens.len()

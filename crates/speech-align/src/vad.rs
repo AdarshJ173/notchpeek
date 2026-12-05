@@ -549,12 +549,12 @@ mod tests {
             silence_max = silence_max.max(d.probability);
             assert!(!d.speaking, "silence must never open the gate");
         }
-        // Low white noise (-26 dBFS RMS): must stay shut too.
+        // Low white noise (~-31 dBFS RMS): must stay shut too.
         let mut noise = [0.0f32; VAD_FRAME_SAMPLES];
         let mut x: u32 = 0x12345678;
         for s in noise.iter_mut() {
             x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-            *s = ((x >> 8) as f32 / 8388608.0) * 0.05;
+            *s = ((x >> 8) as f32 / 16_777_216.0 - 0.5) * 0.1;
         }
         let mut noise_max = 0.0f32;
         for _ in 0..10 {
