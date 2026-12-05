@@ -47,7 +47,9 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     );
     var out: VsOut;
     out.pos = vec4<f32>(positions[idx], 0.0, 1.0);
-    out.uv = positions[idx] * 0.5 + vec2<f32>(0.5, 0.5);
+    // Clip-space +y is the top of the target; image row 0 is the top row.
+    let p = positions[idx];
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return out;
 }
 
