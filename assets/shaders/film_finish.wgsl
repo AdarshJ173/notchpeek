@@ -4,9 +4,9 @@
 // Inputs:
 //   binding(0) color : input frame (rgba8, read)
 //   binding(1) out   : finished frame (rgba8, write, alpha forced to 1)
-//   binding(2) lut   : LUT table, `lut_size^3` vec4<f32> entries in
+//   binding(2) params: FinishParams (uniform)
+//   binding(3) lut   : LUT table, `lut_size^3` vec4<f32> entries in
 //                     R-fastest, then G, then B order (storage, read)
-//   binding(3) params: FinishParams (uniform)
 //
 // Order: ACES fit (display-referred approximation) -> LUT -> vignette ->
 // grain. Grain is a hash of (pixel, frame_seed): identical seeds give
@@ -25,8 +25,8 @@ struct FinishParams {
 
 @group(0) @binding(0) var color_tex: texture_storage_2d<rgba8unorm, read>;
 @group(0) @binding(1) var out_tex: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(2) var<storage, read> lut: array<vec4<f32>>;
-@group(0) @binding(3) var<uniform> params: FinishParams;
+@group(0) @binding(2) var<uniform> params: FinishParams;
+@group(0) @binding(3) var<storage, read> lut: array<vec4<f32>>;
 
 // Narkowicz ACES filmic fit, clamped to the unit cube.
 fn aces(x: vec3<f32>) -> vec3<f32> {

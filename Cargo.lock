@@ -528,14 +528,17 @@ version = "0.1.0"
 dependencies = [
  "biquad",
  "core-state",
+ "crossbeam-channel",
  "directories",
  "ebur128",
+ "hound",
  "naga",
  "nnnoiseless",
  "ort",
  "reqwest",
  "serde",
  "tokio",
+ "wgpu",
 ]
 
 [[package]]
