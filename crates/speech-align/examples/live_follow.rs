@@ -132,9 +132,9 @@ fn pump_frame(
     for ev in asr.drain_events() {
         println!("  ASR @ {elapsed_s:5.1}s: {:?} (conf {:.2})", ev.text, ev.confidence);
         tokens.extend(ev.text.split_whitespace().map(|s| s.to_string()));
-        if let Some(err) = asr.take_last_error() {
-            eprintln!("  asr worker: {err}");
-        }
+    }
+    if let Some(err) = asr.take_last_error() {
+        eprintln!("  asr worker: {err}");
     }
     if let Some(cmd) =
         driver.update(VAD_FRAME_SAMPLES as f32 / 16_000.0, energy, decision.speaking, &tokens)
@@ -184,23 +184,21 @@ fn drive_wav(path: &Path, vad: &mut VadEngine, asr: &AsrRunner, driver: &mut Scr
             std::thread::sleep(frame_dt - spent);
         }
     }
-    // Flush: the final hop fires ~2 s after the last audio. Stop after
-    // two post-audio transcript events (full-window result + confirmation)
-    // or a 15 s hard cap, whichever comes first.
-    let mut post_events = 0u32;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    // Flush: the last in-audio hop lands ~2 s after the final frame and
+    // its transcript is the definitive full-window result. Trailing silence
+    // decodes to empty (EOS first, correctly not emitted), so one post-audio
+    // event — or an 8 s hard cap when the tail is pure silence — ends it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while std::time::Instant::now() < deadline {
         let frame = [0.0f32; VAD_FRAME_SAMPLES];
         if pump_frame(&frame, vad, asr, driver, total, elapsed) > 0 {
-            post_events += 1;
-            if post_events >= 2 || driver.word_index() >= total {
-                // A few extra silent ticks so the speaking=false flip emits.
-                for _ in 0..4 {
-                    let frame = [0.0f32; VAD_FRAME_SAMPLES];
-                    pump_frame(&frame, vad, asr, driver, total, elapsed);
-                }
-                break;
+            // First post-audio transcript: the definitive final window (the
+            // worker is sequential, so nothing newer is in flight).
+            for _ in 0..4 {
+                let frame = [0.0f32; VAD_FRAME_SAMPLES];
+                pump_frame(&frame, vad, asr, driver, total, elapsed);
             }
+            break;
         }
         elapsed += VAD_FRAME_SAMPLES as f32 / 16_000.0;
         std::thread::sleep(frame_dt);

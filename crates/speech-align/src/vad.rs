@@ -575,14 +575,19 @@ mod tests {
             .collect();
         let mut speech_max = 0.0f32;
         let mut ever_speaking = false;
+        let mut frames = 0u32;
+        let t0 = std::time::Instant::now();
         for chunk in pcm.as_chunks::<VAD_FRAME_SAMPLES>().0 {
             let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
             frame.copy_from_slice(chunk);
             let d = engine.process_frame(&frame).unwrap();
             speech_max = speech_max.max(d.probability);
             ever_speaking |= d.speaking;
+            frames += 1;
         }
+        let vad_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames.max(1) as f64;
         eprintln!("vad real-model: silence_max={silence_max:.4} noise_max={noise_max:.4} speech_max={speech_max:.4}");
+        eprintln!("vad latency: {vad_ms:.3} ms/frame ({frames} frames)");
         assert!(silence_max < 0.30, "silence_max={silence_max}");
         assert!(noise_max < 0.30, "noise_max={noise_max}");
         assert!(speech_max > 0.50, "speech_max={speech_max}");

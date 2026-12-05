@@ -57,9 +57,11 @@ pub const MOONSHINE_EOS_ID: i64 = 2;
 pub const MOONSHINE_VOCAB_SIZE: usize = 32_768;
 /// Hard stop for one window's greedy loop (far past any 8 s utterance).
 pub const MOONSHINE_MAX_NEW_TOKENS: usize = 96;
-/// Tail window re-transcribed on every hop (8 s keeps encoder inference
-/// well under the update cadence; see the latency test).
-pub const MOONSHINE_WINDOW_SECONDS: f32 = 8.0;
+/// Tail window re-transcribed on every hop (6 s keeps one encoder +
+/// decoder pass under the 300 ms update budget on this CPU — measured
+/// ~265 ms release for a 5.7 s window — while still covering ~14 words,
+/// more than the aligner advances per hop).
+pub const MOONSHINE_WINDOW_SECONDS: f32 = 6.0;
 /// New audio per inference hop (2 s): the sub-300 ms cadence budget is met
 /// by running at most one ~100 ms inference per hop.
 pub const MOONSHINE_HOP_SAMPLES: usize = 32_000;
@@ -1003,7 +1005,7 @@ pub fn tail_is_silence(tail: &[f32]) -> bool {
     crate::audio::dbfs_of_rms(crate::audio::rms_of(tail)) < MOONSHINE_SILENCE_DBFS
 }
 
-/// Worker body for the Moonshine path: sliding 8 s tail, one inference per
+/// Worker body for the Moonshine path: sliding 6 s tail, one inference per
 /// 2 s of new audio, silence-skipped, full-tail partials per hop. The
 /// aligner downstream dedupes re-emitted prefixes (repeats/ad-libs hold).
 fn moonshine_worker_loop(
@@ -1013,7 +1015,8 @@ fn moonshine_worker_loop(
     mut recognizer: MoonshineRecognizer,
     last_error: &Mutex<Option<String>>,
 ) {
-    let mut window = SlidingWindow::new((ASR_SAMPLE_RATE as f32 * ASR_WINDOW_SECONDS) as usize);
+    let mut window =
+        SlidingWindow::new((ASR_SAMPLE_RATE as f32 * MOONSHINE_WINDOW_SECONDS) as usize);
     let mut since_emit = 0usize;
     loop {
         if stop.load(Ordering::Relaxed) {
