@@ -3,7 +3,11 @@
 //!
 //! Three engines, matching [`core_state::config::ScrollEngine`]:
 //! - [`VoiceLockedAsr`](core_state::config::ScrollEngine::VoiceLockedAsr):
-//!   VAD-gated Smith-Waterman word lock (see [`Aligner`]).
+//!   hybrid predictive lock: a live WPM estimate (from confirmed aligner
+//!   advances per VAD-active second) advances a fractional display position
+//!   between ASR hops, and every confirmation snaps/corrects it —
+//!   lookahead-clamped so ASR can always catch up, frozen within one tick
+//!   of VAD silence (see [`PaceEstimator`]).
 //! - [`VoiceEnergyRms`](core_state::config::ScrollEngine::VoiceEnergyRms):
 //!   calibrated-WPM advance while the VAD gate is open, frozen in silence.
 //! - [`ManualWpm`](core_state::config::ScrollEngine::ManualWpm): fixed WPM
@@ -15,7 +19,7 @@
 
 use core_state::config::ScrollEngine;
 
-use crate::align::{Aligner, Script};
+use crate::align::{Aligner, AlignKind, Script, WINDOW_AHEAD};
 
 /// One scroll update for the notch renderer.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +34,80 @@ pub struct ScrollCommand {
     pub voice_energy: f32,
 }
 
+/// Live speaking-pace estimate from confirmed aligner advances per
+/// VAD-active second. The hybrid ASR engine advances its fractional display
+/// position at this pace between ASR hops; every confirmation re-anchors it.
+///
+/// The estimate is an EWMA (fast first observation, then slow tracking) over
+/// per-advance rates, clamped to plausible speech. Only VAD-open time counts,
+/// so pauses never dilute the pace. Snap-backs and external seeks reseed the
+/// baseline without feeding the rate.
+#[derive(Debug)]
+struct PaceEstimator {
+    wpm: f32,
+    active_secs: f32,
+    last_adv_active: f32,
+    last_cursor: usize,
+    observed: bool,
+}
+
+/// EWMA weight for the first confirmed advance (startup matters most).
+const PACE_FIRST_ALPHA: f32 = 0.6;
+/// EWMA weight once tracking.
+const PACE_ALPHA: f32 = 0.3;
+/// Advances spanning less VAD-active time are too noisy to learn from.
+const PACE_MIN_DT_SECS: f32 = 0.25;
+/// Plausible human speech pace; instant observations clamp into this.
+const PACE_MIN_WPM: f32 = 40.0;
+const PACE_MAX_WPM: f32 = 380.0;
+
+impl PaceEstimator {
+    fn new(initial_wpm: f32) -> Self {
+        Self {
+            wpm: initial_wpm.max(1.0),
+            active_secs: 0.0,
+            last_adv_active: 0.0,
+            last_cursor: 0,
+            observed: false,
+        }
+    }
+
+    /// Fold one tick of VAD gate state into the active-time clock.
+    fn tick(&mut self, dt_secs: f32, speaking: bool) {
+        if speaking && dt_secs > 0.0 {
+            self.active_secs += dt_secs;
+        }
+    }
+
+    /// Fold one aligner decision into the pace estimate. `before`/`after`
+    /// are the confirmed cursor around the feed.
+    fn observe(&mut self, before: usize, after: usize, kind: AlignKind) {
+        if matches!(kind, AlignKind::SnappedBack) || after < before {
+            // Restart/seek: re-anchor the baseline, learn nothing.
+            self.last_cursor = after;
+            self.last_adv_active = self.active_secs;
+            return;
+        }
+        if after > before {
+            let words = (after - before) as f32;
+            let dt = self.active_secs - self.last_adv_active;
+            self.last_cursor = after;
+            if dt >= PACE_MIN_DT_SECS {
+                let inst = (words / dt * 60.0).clamp(PACE_MIN_WPM, PACE_MAX_WPM);
+                let alpha = if self.observed { PACE_ALPHA } else { PACE_FIRST_ALPHA };
+                self.wpm += alpha * (inst - self.wpm);
+                self.last_adv_active = self.active_secs;
+                self.observed = true;
+            }
+        }
+    }
+
+    /// Current pace estimate (words per minute of VAD-active speech).
+    fn wpm(&self) -> f32 {
+        self.wpm
+    }
+}
+
 /// Engine combining VAD, aligner, and WPM fallback into scroll commands.
 #[derive(Debug)]
 pub struct ScrollDriver {
@@ -37,29 +115,31 @@ pub struct ScrollDriver {
     mode: ScrollEngine,
     wpm: f32,
     frac_pos: f32,
+    estimator: PaceEstimator,
     last_emitted: Option<(usize, bool)>,
 }
 
 impl ScrollDriver {
     /// New driver at the start of `script`, scrolling at `wpm` in the
-    /// fallback/manual engines.
+    /// fallback/manual engines (and as the initial pace for the hybrid
+    /// ASR engine until the first confirmation).
     pub fn new(script: Script, mode: ScrollEngine, wpm: f32) -> Self {
         Self {
             aligner: Aligner::new(script),
             mode,
             wpm: wpm.max(1.0),
             frac_pos: 0.0,
+            estimator: PaceEstimator::new(wpm),
             last_emitted: None,
         }
     }
 
     /// Switch engine mid-take. Entering a WPM engine seeds the fractional
-    /// position from the ASR cursor so the text never jumps backwards.
+    /// position from the ASR cursor so the text never jumps backwards;
+    /// entering ASR mode re-anchors the prediction to the confirmed cursor.
     pub fn set_mode(&mut self, mode: ScrollEngine) {
         self.mode = mode;
-        if !matches!(mode, ScrollEngine::VoiceLockedAsr) {
-            self.frac_pos = self.aligner.cursor() as f32;
-        }
+        self.frac_pos = self.aligner.cursor() as f32;
     }
 
     /// Current engine.
@@ -67,7 +147,8 @@ impl ScrollDriver {
         self.mode
     }
 
-    /// Recalibrate WPM (words per minute, clamped to >= 1).
+    /// Recalibrate WPM (words per minute, clamped to >= 1). Seeds both the
+    /// fallback engines and the hybrid predictor's starting pace.
     pub fn set_wpm(&mut self, wpm: f32) {
         self.wpm = wpm.max(1.0);
     }
@@ -77,12 +158,25 @@ impl ScrollDriver {
         self.wpm
     }
 
-    /// Current word index (ASR cursor or WPM position).
+    /// Live measured pace (words per minute of VAD-active speech) from
+    /// confirmed alignments. Starts at the calibrated WPM and tracks the
+    /// speaker; unaffected by pauses.
+    pub fn measured_wpm(&self) -> f32 {
+        self.estimator.wpm()
+    }
+
+    /// Current word index: predicted position in ASR mode (confirmation
+    /// cursor plus bounded predictive lead), WPM position otherwise.
     pub fn word_index(&self) -> usize {
         match self.mode {
-            ScrollEngine::VoiceLockedAsr => self.aligner.cursor(),
+            ScrollEngine::VoiceLockedAsr => (self.frac_pos as usize).min(self.aligner.script().len()),
             _ => self.frac_pos as usize,
         }
+    }
+
+    /// Confirmed cursor (last ASR-anchored position, no predictive lead).
+    pub fn confirmed_cursor(&self) -> usize {
+        self.aligner.cursor()
     }
 
     /// Direct access to the aligner (seek/reset by the orchestration layer).
@@ -91,9 +185,17 @@ impl ScrollDriver {
     }
 
     /// Advance one tick. `dt_secs` is wall time, `voice_energy` the smoothed
-    /// 0..1 envelope, `speaking` the VAD gate, `new_tokens` freshly
-    /// recognized transcript tokens (ASR mode only; ignored otherwise).
-    /// Returns `Some` when the word index or speaking flag changed.
+    /// 0..1 envelope, `speaking` the VAD gate, `new_tokens` STABLE transcript
+    /// tokens since the last call (see [`crate::asr::StableTokenFilter`];
+    /// empty on pure time ticks). Returns `Some` when the word index or
+    /// speaking flag changed.
+    ///
+    /// In ASR mode the display position predicts forward at the measured
+    /// pace while VAD is open (clamped to the aligner's lookahead bound so
+    /// the next confirmation can always land), and every feed re-anchors
+    /// it: advances snap forward, snap-backs pull back, unconfirmed feeds
+    /// cap the lead at one word past confirmed. Silence freezes prediction
+    /// on the next tick.
     pub fn update(
         &mut self,
         dt_secs: f32,
@@ -108,8 +210,35 @@ impl ScrollDriver {
         let dt = dt_secs.max(0.0);
         match self.mode {
             ScrollEngine::VoiceLockedAsr => {
+                self.estimator.tick(dt, speaking);
+                if speaking {
+                    self.frac_pos += self.estimator.wpm() / 60.0 * dt;
+                }
+                // Never predict past what the aligner window can still see:
+                // the next confirmation must always be able to land.
+                let bound = (self.aligner.cursor() + WINDOW_AHEAD) as f32;
+                if self.frac_pos > bound {
+                    self.frac_pos = bound;
+                }
                 if !new_tokens.is_empty() {
-                    self.aligner.feed(new_tokens);
+                    let before = self.aligner.cursor();
+                    let decision = self.aligner.feed(new_tokens);
+                    let after = decision.cursor;
+                    self.estimator.observe(before, after, decision.kind);
+                    match decision.kind {
+                        AlignKind::Advanced => {
+                            self.frac_pos = self.frac_pos.max(after as f32);
+                        }
+                        AlignKind::SnappedBack => {
+                            self.frac_pos = after as f32;
+                        }
+                        AlignKind::Held => {
+                            let cap = after as f32 + 1.0;
+                            if self.frac_pos > cap {
+                                self.frac_pos = cap;
+                            }
+                        }
+                    }
                 }
             }
             ScrollEngine::VoiceEnergyRms => {
@@ -121,10 +250,7 @@ impl ScrollDriver {
                 self.frac_pos += self.wpm / 60.0 * dt;
             }
         }
-        let word_index = match self.mode {
-            ScrollEngine::VoiceLockedAsr => self.aligner.cursor().min(len),
-            _ => (self.frac_pos as usize).min(len),
-        };
+        let word_index = (self.frac_pos as usize).min(len);
         let changed = self.last_emitted != Some((word_index, speaking));
         if !changed {
             return None;
@@ -139,27 +265,19 @@ impl ScrollDriver {
     }
 
     /// Pixel anchor for `word_index`: script line top, lerped fractionally
-    /// in the WPM engines so mid-word ticks still move smoothly.
+    /// so mid-word ticks move smoothly (both the WPM engines and the hybrid
+    /// ASR predictor drive `frac_pos` continuously).
     fn target_y(&self, word_index: usize) -> f32 {
         let words = self.aligner.script().words();
         if words.is_empty() {
             return 0.0;
         }
-        match self.mode {
-            ScrollEngine::VoiceLockedAsr => {
-                words.get(word_index).map(|w| w.pixel_y).unwrap_or_else(|| {
-                    words.last().map(|w| w.pixel_y).unwrap_or(0.0)
-                })
-            }
-            _ => {
-                let i0 = (word_index as f32).clamp(0.0, words.len() as f32 - 1.0);
-                let i0u = i0 as usize;
-                let frac = (self.frac_pos - i0).clamp(0.0, 1.0);
-                let y0 = words[i0u].pixel_y;
-                let y1 = words.get(i0u + 1).map(|w| w.pixel_y).unwrap_or(y0);
-                y0 + (y1 - y0) * frac
-            }
-        }
+        let i0 = (word_index as f32).clamp(0.0, words.len() as f32 - 1.0);
+        let i0u = i0 as usize;
+        let frac = (self.frac_pos - i0).clamp(0.0, 1.0);
+        let y0 = words[i0u].pixel_y;
+        let y1 = words.get(i0u + 1).map(|w| w.pixel_y).unwrap_or(y0);
+        y0 + (y1 - y0) * frac
     }
 }
 
@@ -203,22 +321,120 @@ mod tests {
     }
 
     #[test]
-    fn asr_mode_follows_the_aligner_cursor() {
-        let mut d = ScrollDriver::new(script(), ScrollEngine::VoiceLockedAsr, 145.0);
+    fn asr_mode_predicts_between_confirmations_and_corrects() {
+        // 9 words: room for the predictor to run ahead of confirmations.
+        let body = "alpha beta gamma\ndelta epsilon zeta\neta theta iota";
+        let mut d = ScrollDriver::new(
+            Script::from_text(body, 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
         // No tokens yet: word 0, speaking false — the opening emission.
         let cmd = d.update(0.016, 0.0, false, &[]).expect("opening emission");
         assert_eq!((cmd.word_index, cmd.target_scroll_y), (0, 0.0));
-        // Steady state is quiet.
         assert!(d.update(0.016, 0.0, false, &[]).is_none());
-        // Speech advances the cursor onto line 2 (y=24).
+        // Speech confirms the first line (cursor 3, line 2 at y=24).
         let cmd = d
             .update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma"]))
             .expect("advance emits");
         assert_eq!(cmd.word_index, 3);
         assert_eq!(cmd.target_scroll_y, 24.0);
         assert!(cmd.speaking);
-        // Ad-libs hold: no emission without motion.
+        assert_eq!(d.confirmed_cursor(), 3);
+        // Between hops the display predicts forward at the measured pace —
+        // confirmation stays behind at 3.
+        let cmd = d.update(0.5, 0.9, true, &[]).expect("prediction emits");
+        assert!(cmd.word_index > 3, "display must lead, got {}", cmd.word_index);
+        assert!(cmd.word_index <= 3 + WINDOW_AHEAD);
+        assert_eq!(d.confirmed_cursor(), 3);
+        // A garbled feed never moves the confirmed cursor and caps the
+        // display lead at one word past confirmed.
+        let cmd = d
+            .update(0.5, 0.2, true, &toks(&["zebra"]))
+            .expect("correction emits");
+        assert_eq!(d.confirmed_cursor(), 3);
+        assert!(cmd.word_index <= 4, "lead must correct, got {}", cmd.word_index);
+        // A second garbled feed freezes the display: no further drift.
         assert!(d.update(0.5, 0.2, true, &toks(&["zebra"])).is_none());
+        // Silence freezes prediction within one tick (speaking flips once).
+        let frozen = d.word_index();
+        let cmd = d.update(0.5, 0.0, false, &[]).expect("speaking flip emits");
+        assert_eq!(cmd.word_index, frozen);
+        for _ in 0..5 {
+            assert!(d.update(0.5, 0.0, false, &[]).is_none());
+        }
+        assert_eq!(d.word_index(), frozen);
+        assert_eq!(d.confirmed_cursor(), 3);
+    }
+
+    #[test]
+    fn asr_prediction_clamps_to_the_aligner_lookahead() {
+        let mut words = String::new();
+        for i in 0..30 {
+            words.push_str(&format!("w{i} "));
+        }
+        let mut d = ScrollDriver::new(
+            Script::from_text(&words, 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        // A minute of speech with no confirmation: prediction must stop at
+        // cursor + WINDOW_AHEAD so the next confirmation can always land.
+        let cmd = d.update(60.0, 0.9, true, &[]).expect("emits");
+        assert_eq!(cmd.word_index, WINDOW_AHEAD);
+        assert_eq!(d.confirmed_cursor(), 0);
+    }
+
+    #[test]
+    fn asr_snapback_pulls_the_prediction_back() {
+        let mut d = ScrollDriver::new(
+            Script::from_text("alpha beta gamma delta epsilon", 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        d.update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma", "delta"]));
+        assert_eq!(d.confirmed_cursor(), 4);
+        // Predict ahead with pure time ticks, then restart the sentence:
+        // the snap-back pulls the display back to the confirmed cursor.
+        d.update(1.0, 0.9, true, &[]);
+        assert!(d.word_index() > 4, "prediction must lead first");
+        d.update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma"]));
+        assert_eq!(d.confirmed_cursor(), 3);
+        assert_eq!(d.word_index(), 3);
+    }
+
+    #[test]
+    fn pace_estimator_learns_from_confirmed_advances() {
+        let mut e = PaceEstimator::new(145.0);
+        assert_eq!(e.wpm(), 145.0);
+        // Silence never counts, and a hold teaches nothing.
+        e.tick(2.0, false);
+        e.observe(0, 0, AlignKind::Held);
+        assert_eq!(e.wpm(), 145.0);
+        // 3 words in 1.5 active seconds = 120 wpm, first alpha 0.6.
+        e.tick(1.5, true);
+        e.observe(0, 3, AlignKind::Advanced);
+        assert!((e.wpm() - 130.0).abs() < 1e-3, "wpm={}", e.wpm());
+        // A wild advance clamps into [40, 380]: 6 words / 0.5 s -> 380.
+        e.tick(0.5, true);
+        e.observe(3, 9, AlignKind::Advanced);
+        assert!((e.wpm() - 205.0).abs() < 1e-3, "wpm={}", e.wpm());
+        // Sub-quantum advances move the baseline but feed no rate.
+        e.tick(0.1, true);
+        e.observe(9, 10, AlignKind::Advanced);
+        assert!((e.wpm() - 205.0).abs() < 1e-3, "wpm={}", e.wpm());
+        // Snap-backs reseed the baseline without teaching.
+        e.tick(1.0, true);
+        e.observe(10, 4, AlignKind::SnappedBack);
+        assert!((e.wpm() - 205.0).abs() < 1e-3, "wpm={}", e.wpm());
+        // External seeks backwards reseed too.
+        e.observe(4, 1, AlignKind::Held);
+        e.tick(2.0, true);
+        e.observe(1, 5, AlignKind::Advanced); // 4 words / 2 s = 120 wpm
+        let expect = 205.0 + 0.3 * (120.0 - 205.0);
+        assert!((e.wpm() - expect).abs() < 1e-3, "wpm={}", e.wpm());
     }
 
     #[test]
@@ -321,23 +537,35 @@ mod tests {
             cursor >= 13,
             "cursor must reach the end of the spoken line (14 words), got {cursor}"
         );
-        // Ad-libs hold: nonsense tokens must not move the cursor.
-        let held = d.word_index();
+        // Hybrid contract: the CONFIRMED cursor sits exactly at the end of
+        // the spoken line; ad-libs never move it, and the display lead caps
+        // at one word past confirmed, then freezes.
+        assert_eq!(d.confirmed_cursor(), 14, "spoken line is 14 words");
         let adlibs = ["zebra", "xylophone", "quasar", "blorpt"]
             .iter()
             .map(|s| s.to_string())
             .collect::<Vec<_>>();
         d.update(0.5, 0.4, true, &adlibs);
-        assert_eq!(d.word_index(), held, "ad-libs must hold the cursor");
+        assert_eq!(d.confirmed_cursor(), 14, "ad-libs must hold the cursor");
+        assert!(
+            d.word_index() <= 15,
+            "display lead must cap at +1, got {}",
+            d.word_index()
+        );
+        let shown = d.word_index();
+        d.update(0.5, 0.4, true, &adlibs);
+        assert_eq!(d.word_index(), shown, "garble must not drift the display");
+        assert_eq!(d.confirmed_cursor(), 14);
         // Silence holds: no tokens, gate closed — position frozen.
         d.update(0.5, 0.0, false, &[]);
+        let frozen = d.word_index();
         for _ in 0..5 {
             d.update(0.5, 0.0, false, &[]);
         }
-        assert_eq!(d.word_index(), held, "silence must hold the cursor");
-        // The cursor sits at the start of line 2 (pixel anchor = 24 px).
-        assert_eq!(held, 14, "spoken line is 14 words, cursor={held}");
+        assert_eq!(d.word_index(), frozen, "silence must hold the display");
+        assert_eq!(d.confirmed_cursor(), 14, "silence must hold the cursor");
+        // The confirmed cursor sits at the start of line 2 (y = 24 px).
         let words = d.aligner_mut().script();
-        assert_eq!(words.words()[held].pixel_y, 24.0);
+        assert_eq!(words.words()[14].pixel_y, 24.0);
     }
 }
