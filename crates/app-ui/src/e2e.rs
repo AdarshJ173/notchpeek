@@ -149,19 +149,24 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
         handle.start_countdown();
         // Same event the Arming state waits for before spawning the lane.
         let rx = handle.events().clone();
+        eprintln!("e2e: debug: waiting for notch events...");
         match rx.recv_timeout(std::time::Duration::from_secs(15)) {
             Ok(NotchEvent::CountdownFinished) => {
                 stage(2, "notch loaded + CountdownFinished received");
             }
             Ok(other) => {
+                eprintln!("e2e: debug: first event {other:?}");
                 // BackendReady may arrive first; keep waiting for the real one.
                 let deadline = Instant::now() + std::time::Duration::from_secs(15);
                 let mut done = matches!(other, NotchEvent::CountdownFinished);
                 while !done && Instant::now() < deadline {
                     match rx.recv_timeout(std::time::Duration::from_secs(1)) {
                         Ok(NotchEvent::CountdownFinished) => done = true,
-                        Ok(_) => {}
-                        Err(_) => break,
+                        Ok(ev) => eprintln!("e2e: debug: event {ev:?}"),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            return Err("notch event channel disconnected".to_string());
+                        }
                     }
                 }
                 if !done {
@@ -304,7 +309,9 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
 
     // --- 6/7: Stop → TakeDone (same park-and-join as StudioApp::stop_take) ---
     lane.request_stop();
-    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    // Finalize (WAV flush + ffmpeg trailer) can take a while after a long
+    // take; the lane itself reports TakeDone or Error.
+    let deadline = Instant::now() + std::time::Duration::from_secs(90);
     let stats = loop {
         let mut done = None;
         for ev in lane.events().try_iter() {

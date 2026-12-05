@@ -272,7 +272,13 @@ fn lane_main(
         if let Some(frame) = newest {
             // Guard against a mid-take camera restart at another size.
             if frame.rgb.len() == expect_bytes {
-                let _ = push_frame_to_recorder(&recorder, &frame);
+                // A dead recorder (ffmpeg gone) must fail LOUD here: the
+                // lane would otherwise "record" silence into a dead child
+                // and only discover it at finalize.
+                if let Err(e) = push_frame_to_recorder(&recorder, &frame) {
+                    emit(LaneEvent::Error(format!("recorder feed failed: {e}")));
+                    break;
+                }
             } else {
                 dropped.fetch_add(1, Ordering::Relaxed);
             }
