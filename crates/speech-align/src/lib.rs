@@ -14,5 +14,10 @@ pub use align::{
     ADVANCE_CONFIDENCE, MAX_HYPOTHESIS_TOKENS, SNAPBACK_CONFIDENCE, WINDOW_AHEAD,
     WINDOW_BACK, AlignDecision, AlignKind, Aligner, Script, ScriptWord,
 };
-pub use audio::{default_input_name, default_output_name, init_ort_environment, list_input_names, make_resampler, open_ring, ort_api_minor_version, resample_chunk, wav_spec_48k_mono};
+pub use audio::{
+    AudioCapture, CaptureConfig, FrontEnd, LiveLevels, VoiceEnvelope, dbfs_of_rms,
+    default_input_name, default_output_name, energy_of_dbfs, init_ort_environment,
+    list_input_names, make_resampler, open_ring, ort_api_minor_version, resample_chunk,
+    rms_of, run_dispatch, start_capture, wav_spec_48k_mono,
+};
 pub use phonetics::{double_metaphone, double_metaphone_primary, levenshtein, normalize_word, similarity, soundex, token_score, token_score_normalized, token_score_with_keys};
