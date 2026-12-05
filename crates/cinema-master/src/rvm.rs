@@ -225,6 +225,22 @@ pub fn depth_from_alpha(alpha: &[f32], focus: f32) -> Vec<u8> {
         .collect()
 }
 
+/// Expand a grayscale depth map (`w*h` bytes) to RGBA8 (`w*h*4`): depth
+/// replicated into RGB, opaque alpha. The bokeh shader binds RGBA8
+/// storage textures, so every P2 path must go through this before
+/// `PreparedPass::run` (passing the grayscale buffer panics on the byte
+/// length assert).
+pub fn depth_to_rgba(depth: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; depth.len() * 4];
+    for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(depth.iter()) {
+        dst[0] = *src;
+        dst[1] = *src;
+        dst[2] = *src;
+        dst[3] = 255;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +295,18 @@ mod tests {
     fn depth_from_alpha_thresholds_at_half() {
         let out = depth_from_alpha(&[0.0, 0.49, 0.5, 1.0], 0.35);
         assert_eq!(out, vec![255, 255, (0.35f32 * 255.0).round() as u8, (0.35f32 * 255.0).round() as u8]);
+    }
+
+    #[test]
+    fn depth_to_rgba_matches_shader_input_contract() {
+        // The bokeh pass binds RGBA8 storage textures: w*h*4 bytes, depth
+        // in RGB, opaque. (Regression: the RVM alpha-only path once passed
+        // the w*h grayscale buffer and panicked in PreparedPass::run.)
+        let rgba = depth_to_rgba(&[0, 128, 255]);
+        assert_eq!(rgba.len(), 12);
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[4..8], &[128, 128, 128, 255]);
+        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
     }
 
     /// Runs the REAL RVM model when `LENSPEAK_RVM` points at it; skips

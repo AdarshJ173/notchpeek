@@ -34,7 +34,8 @@ pub use gpu::{
     uniform_bokeh, uniform_bytes, uniform_denoise, uniform_finish, uniform_mixed,
 };
 pub use rvm::{
-    RvmMatte, combine_depth_with_alpha, depth_from_alpha, rec_shapes, working_res,
+    RvmMatte, combine_depth_with_alpha, depth_from_alpha, depth_to_rgba, rec_shapes,
+    working_res,
 };
 pub use providers::{
     build_session, describe_inputs, describe_outputs, ort_env, preferred_provider_order,

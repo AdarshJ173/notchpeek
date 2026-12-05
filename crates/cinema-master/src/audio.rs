@@ -351,33 +351,31 @@ pub fn spectral_gate(input: &[f32]) -> Vec<f32> {
 
 /// Integrated loudness of interleaved stereo 48 kHz, in LUFS.
 pub fn integrated_lufs_stereo(interleaved: &[f32]) -> Result<f64, String> {
-    let mut meter = meter_48k_stereo()?;
-    // ebur128 consumes arbitrary block sizes; feed in 480-frame chunks.
-    for chunk in interleaved.chunks(960) {
-        let mut frame = chunk.to_vec();
-        // Pad odd chunk to whole frames (stereo).
-        while frame.len() % 2 != 0 {
-            frame.push(0.0);
-        }
-        meter
-            .add_frames_f32(&frame)
-            .map_err(|e| format!("meter feed: {e}"))?;
-    }
-    meter.loudness_global().map_err(|e| format!("meter read: {e}"))
+    let (lufs, _) = measure_lufs_and_peak(interleaved)?;
+    Ok(lufs)
 }
 
 /// Maximum true peak (dBTP) across both channels of interleaved stereo 48k.
 pub fn true_peak_db(interleaved: &[f32]) -> Result<f64, String> {
+    let (_, peak) = measure_lufs_and_peak(interleaved)?;
+    Ok(peak)
+}
+
+/// One ebur128 pass yielding integrated loudness AND max true peak.
+/// Feeding the meter dominates mastering time (two full signal passes per
+/// normalize round), so every (lufs, peak) pair in [`master_audio`] shares
+/// a single feed. Chunks are passed as slices (no per-chunk allocation;
+/// stereo input always splits into whole frames).
+pub fn measure_lufs_and_peak(interleaved: &[f32]) -> Result<(f64, f64), String> {
     let mut meter = meter_48k_stereo()?;
+    // ebur128 consumes arbitrary block sizes; feed in 480-frame chunks.
     for chunk in interleaved.chunks(960) {
-        let mut frame = chunk.to_vec();
-        while frame.len() % 2 != 0 {
-            frame.push(0.0);
-        }
+        debug_assert!(chunk.len() % 2 == 0, "stereo must split into frames");
         meter
-            .add_frames_f32(&frame)
-            .map_err(|e| format!("peak feed: {e}"))?;
+            .add_frames_f32(chunk)
+            .map_err(|e| format!("meter feed: {e}"))?;
     }
+    let lufs = meter.loudness_global().map_err(|e| format!("meter read: {e}"))?;
     let mut peak = 0.0f64;
     for ch in 0..2 {
         peak = peak.max(
@@ -386,7 +384,7 @@ pub fn true_peak_db(interleaved: &[f32]) -> Result<f64, String> {
                 .map_err(|e| format!("true peak read: {e}"))?,
         );
     }
-    Ok(20.0 * peak.max(1e-12).log10())
+    Ok((lufs, 20.0 * peak.max(1e-12).log10()))
 }
 
 fn apply_gain_db(samples: &mut [f32], gain_db: f64) {
@@ -431,6 +429,16 @@ pub struct MasteredAudio {
     pub notice: Option<String>,
 }
 
+/// nnnoiseless + spectral gate on both channels, in parallel (channels
+/// are independent; the join order is fixed so output is deterministic).
+fn denoise_gate_pair(left: Vec<f32>, right: Vec<f32>) -> (Vec<f32>, Vec<f32>) {
+    std::thread::scope(|s| {
+        let hl = s.spawn(|| spectral_gate(&nn_denoise_channel(&left)));
+        let hr = s.spawn(|| spectral_gate(&nn_denoise_channel(&right)));
+        (hl.join().unwrap(), hr.join().unwrap())
+    })
+}
+
 /// Full mastering chain on interleaved stereo 48 kHz audio.
 ///
 /// HPF 80 Hz → +2 dB @ 3.5 kHz → −1.5 dB @ 280 Hz → denoise → soft-knee
@@ -470,7 +478,8 @@ pub fn master_audio(
         }
     }
 
-    // 3. Denoise.
+    // 3. Denoise. The two channels are independent: run them on two
+    // threads (std::thread::scope, deterministic join order).
     let mut notice = None;
     let df3_ok = options.df3_dir.as_ref().is_some_and(|d| {
         ["deepfilternet3_enc.onnx", "deepfilternet3_erb.onnx", "deepfilternet3_df.onnx"]
@@ -486,9 +495,7 @@ pub fn master_audio(
             }
             Err(e) => {
                 notice = Some(format!("DeepFilterNet3 failed ({e}); used nnnoiseless + spectral gate"));
-                for ch in [&mut left, &mut right] {
-                    *ch = spectral_gate(&nn_denoise_channel(ch));
-                }
+                (left, right) = denoise_gate_pair(left, right);
             }
         }
     } else {
@@ -497,9 +504,7 @@ pub fn master_audio(
                 "DeepFilterNet3 models missing; used nnnoiseless + spectral gate".to_string(),
             );
         }
-        for ch in [&mut left, &mut right] {
-            *ch = spectral_gate(&nn_denoise_channel(ch));
-        }
+        (left, right) = denoise_gate_pair(left, right);
     }
 
     // 4. Soft-knee compression per channel.
@@ -511,29 +516,54 @@ pub fn master_audio(
     }
 
     // 5. Re-interleave, normalize to target, true-peak limit (≤2 rounds).
+    // One shared meter feed per (lufs, peak) pair; the final report reuses
+    // the last round's measurement when no gain followed it.
     let mut stereo = Vec::with_capacity(input.len());
     for (l, r) in left.iter().zip(right.iter()) {
         stereo.push(*l);
         stereo.push(*r);
     }
+    let mut measured: Option<(f64, f64)> = None;
     for _ in 0..2 {
-        let lufs = integrated_lufs_stereo(&stereo)?;
+        let (lufs, peak) = measure_lufs_and_peak(&stereo)?;
         if !lufs.is_finite() {
-            break; // digital silence: nothing to normalize
-        }
-        apply_gain_db(&mut stereo, options.target_lufs - lufs);
-        let peak = true_peak_db(&stereo)?;
-        if peak <= options.true_peak_ceiling_db + 1e-9 {
+            measured = None; // digital silence: nothing to normalize
             break;
         }
-        apply_gain_db(&mut stereo, options.true_peak_ceiling_db - peak);
+        let mut gained = false;
+        if (lufs - options.target_lufs).abs() > 1e-9 {
+            apply_gain_db(&mut stereo, options.target_lufs - lufs);
+            gained = true;
+        }
+        // Re-measure only when the LUFS gain moved the signal (the peak
+        // check needs post-gain values); otherwise reuse this round's.
+        let (lufs_now, peak_now) = if gained {
+            measure_lufs_and_peak(&stereo)?
+        } else {
+            (lufs, peak)
+        };
+        if peak_now <= options.true_peak_ceiling_db + 1e-9 {
+            measured = Some((lufs_now, peak_now));
+            break;
+        }
+        apply_gain_db(&mut stereo, options.true_peak_ceiling_db - peak_now);
+        measured = None; // gained again: must re-measure below
     }
+    let mut clamped = false;
     for s in stereo.iter_mut() {
-        *s = s.clamp(-1.0, 1.0);
+        let c = s.clamp(-1.0, 1.0);
+        clamped |= *s != c;
+        *s = c;
     }
 
-    let lufs = integrated_lufs_stereo(&stereo).unwrap_or(f64::NEG_INFINITY);
-    let peak_db = true_peak_db(&stereo).unwrap_or(f64::NEG_INFINITY);
+    let (lufs, peak_db) = match (measured, clamped) {
+        // Nothing moved the signal after the last measurement: reuse it.
+        (Some((l, p)), false) => (l, p),
+        _ => {
+            let (l, p) = measure_lufs_and_peak(&stereo).unwrap_or((f64::NEG_INFINITY, f64::NEG_INFINITY));
+            (l, p)
+        }
+    };
     Ok(MasteredAudio {
         samples: stereo,
         lufs,
