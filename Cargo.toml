@@ -26,7 +26,7 @@ naga = { version = "30", features = ["wgsl-in"] }
 ort = "2.0.0-rc.15"
 cpal = "0.18.2"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-nokhwa = "0.10.11"
+nokhwa = { version = "0.10.11", features = ["input-v4l"] }
 v4l = "0.14.0"
 ringbuf = "0.6.0"
 crossbeam-channel = "0.5.17"
