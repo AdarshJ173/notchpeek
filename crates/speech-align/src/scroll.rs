@@ -19,7 +19,7 @@
 
 use core_state::config::ScrollEngine;
 
-use crate::align::{Aligner, AlignKind, Script, WINDOW_AHEAD};
+use crate::align::{Aligner, AlignDecision, AlignKind, Script, WINDOW_AHEAD};
 
 /// One scroll update for the notch renderer.
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +252,21 @@ impl ScrollDriver {
                     {
                         trimmed += 1;
                         decision = self.aligner.feed(&new_tokens[trimmed..]);
+                    }
+                    // Short evidence must be exact: a 1-2 token fuzzy match
+                    // (e.g. a trimmed single "will" hitting script "while")
+                    // can otherwise jump the cursor on near-nothing. Roll
+                    // those back to a hold; exact singles still confirm.
+                    if decision.kind == AlignKind::Advanced
+                        && new_tokens.len() - trimmed < 3
+                        && decision.confidence < 0.99
+                    {
+                        self.aligner.set_cursor(before);
+                        decision = AlignDecision {
+                            kind: AlignKind::Held,
+                            cursor: before,
+                            confidence: decision.confidence,
+                        };
                     }
                     let after = decision.cursor;
                     self.estimator.observe(before, after, decision.kind);
@@ -545,6 +560,24 @@ mod tests {
             d.update(0.2, 0.9, true, &stable);
         }
         assert_eq!(d.confirmed_cursor(), 5);
+    }
+
+    #[test]
+    fn short_fuzzy_evidence_cannot_advance() {
+        // "will" fuzzy-matches script "while" at 0.85: past the aligner
+        // gate, but a single token is never enough evidence alone.
+        let mut d = ScrollDriver::new(
+            Script::from_text("go while away", 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        let before = d.confirmed_cursor();
+        d.update(0.5, 0.9, true, &toks(&["will"]));
+        assert_eq!(d.confirmed_cursor(), before, "fuzzy single must hold");
+        // The exact word still confirms.
+        d.update(0.5, 0.9, true, &toks(&["while"]));
+        assert!(d.confirmed_cursor() > before);
     }
 
     #[test]
