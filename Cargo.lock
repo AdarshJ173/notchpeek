@@ -475,6 +475,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "half",
+ "libc",
  "naga",
  "nokhwa",
  "parking_lot 0.13.0",

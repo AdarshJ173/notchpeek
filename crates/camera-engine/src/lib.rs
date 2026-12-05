@@ -29,7 +29,8 @@ pub use preview::{
     GradeParams, InputLayout, PREVIEW_GRADE_WGSL, PreviewRenderer, validate_preview_shader,
 };
 pub use recorder::{
-    AUDIO_QUEUE_DEPTH, AudioParams, EncoderChoice, EncoderKind, FINALIZE_TIMEOUT, PUSH_TIMEOUT,
-    RecordingStats, RunningRecorder, VIDEO_QUEUE_DEPTH, build_ffmpeg_args, ffmpeg_path,
-    probe_encoders, render_devices, select_encoder, start_recording, test_encode,
+    AUDIO_QUEUE_DEPTH, AudioParams, CfrDecision, CfrScheduler, EncoderChoice, EncoderKind,
+    FINALIZE_TIMEOUT, PUSH_TIMEOUT, RecordingStats, RunningRecorder, VIDEO_QUEUE_DEPTH,
+    build_ffmpeg_args, ffmpeg_path, probe_encoders, render_devices, select_encoder, start_recording,
+    test_encode,
 };

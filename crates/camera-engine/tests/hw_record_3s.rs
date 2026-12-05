@@ -97,37 +97,50 @@ fn hw_record_3s_webcam_and_ffprobe() {
         }
     };
 
-    // Record ~3 s of wall-clock. One frame's worth of sine per frame keeps
-    // A/V aligned even if debug decode runs slower than real time.
-    let samples_per_frame = (48_000 / format.fps.max(1)) as usize;
-    let mut frames = 0u32;
+    // Record ~3 s of wall-clock. Audio is paced by the WALL CLOCK (not by
+    // frames) so a slow debug decoder cannot starve it; the pts-driven
+    // writer duplicates video over decoder gaps to hold CFR.
+    let mut audio_sent_pairs = 0u64; // stereo sample-pairs
     let mut phase = 0u64;
+    let mut frames = 0u32;
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(3) {
         let frame = match handle.frames().recv_timeout(Duration::from_secs(5)) {
             Ok(f) => f,
             Err(_) => break,
         };
-        if rec.push_video(&frame.rgb).is_err() {
-            break;
-        }
-        let mut pcm = Vec::with_capacity(samples_per_frame * 2);
-        for s in 0..samples_per_frame {
-            let t = (phase + s as u64) as f32 / 48_000.0;
-            let v = (f32::sin(t * 440.0 * 2.0 * std::f32::consts::PI) * 8000.0) as i16;
-            pcm.push(v);
-            pcm.push(v);
-        }
-        phase += samples_per_frame as u64;
-        if rec.push_audio(&pcm).is_err() {
+        if rec.push_video(&frame.rgb, frame.pts_us).is_err() {
             break;
         }
         frames += 1;
+        // Top up audio to wall-clock elapsed.
+        let want_pairs = start.elapsed().as_micros() as u64 * 48_000 / 1_000_000;
+        while audio_sent_pairs < want_pairs {
+            let n = (want_pairs - audio_sent_pairs).min(4800) as usize;
+            let mut pcm = Vec::with_capacity(n * 2);
+            for s in 0..n {
+                let t = (phase + s as u64) as f32 / 48_000.0;
+                let v = (f32::sin(t * 440.0 * 2.0 * std::f32::consts::PI) * 8000.0) as i16;
+                pcm.push(v);
+                pcm.push(v);
+            }
+            phase += n as u64;
+            audio_sent_pairs += n as u64;
+            if rec.push_audio(&pcm).is_err() {
+                break;
+            }
+        }
     }
-    eprintln!("hw_record_3s: captured {frames} frames in {:?}", start.elapsed());
+    let wall = start.elapsed();
+    eprintln!("hw_record_3s: captured {frames} frames in {wall:?}");
+    eprintln!("hw_record_3s: stopping camera...");
     handle.stop();
+    eprintln!("hw_record_3s: camera stopped; stopping recorder...");
     let stats = match rec.stop() {
-        Ok(s) => s,
+        Ok(s) => {
+            eprintln!("hw_record_3s: recorder stopped");
+            s
+        }
         Err(e) => panic!("recorder stop failed on real hardware: {e}"),
     };
     eprintln!("{stats:?}");
@@ -193,11 +206,19 @@ fn hw_record_3s_webcam_and_ffprobe() {
         String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(-1.0)
     };
     let (dv, da) = (dur("v:0"), dur("a:0"));
-    eprintln!("durations: video={dv:.3}s audio={da:.3}s encoder={}", stats.encoder_name);
+    eprintln!("durations: video={dv:.3}s audio={da:.3}s encoder={} wall={wall:?} captured={frames} dup={} late={}",
+        stats.encoder_name, stats.duplicated_frames, stats.late_frames_dropped);
     assert!(dv > 0.5 && da > 0.5, "streams too short: {dv} / {da}");
     assert!(
-        (dv - da).abs() < 0.5,
+        (dv - da).abs() < 0.15,
         "A/V duration mismatch: video {dv:.3}s vs audio {da:.3}s"
     );
+    // Output length must track wall-clock (CFR hold), not capture rate.
+    let wall_s = wall.as_secs_f64();
+    assert!(
+        (dv - wall_s).abs() < 0.6,
+        "video {dv:.3}s drifted from wall {wall_s:.3}s"
+    );
+    assert!(stats.duplicated_frames > 0, "expected gap dups in debug mode");
     let _ = std::fs::remove_file(&out);
 }

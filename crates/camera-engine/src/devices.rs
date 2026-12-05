@@ -35,10 +35,12 @@ pub fn open_v4l_device(index: usize) -> Result<String, String> {
     }
 }
 
-/// Preview texture format shared by the viewport pipeline (M4). Referencing
-/// our workspace `wgpu` types here keeps the preview on the same version.
+/// Preview texture format shared by the viewport pipeline (M4). Plain
+/// `Rgba8Unorm` (not sRGB): `egui_wgpu::Renderer::register_native_texture`
+/// requires exactly this format, so the grade shader encodes gamma itself
+/// (see `PreviewRenderer::output_format`, which returns the same value).
 pub fn preview_texture_format() -> wgpu::TextureFormat {
-    wgpu::TextureFormat::Rgba8UnormSrgb
+    wgpu::TextureFormat::Rgba8Unorm
 }
 
 /// Usage flags for the preview texture (sampled in the grade shader, and a
@@ -66,9 +68,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_format_is_filterable_srgb() {
+    fn preview_format_is_displayable() {
+        // Must match PreviewRenderer::output_format: egui native textures
+        // require plain Rgba8Unorm (gamma is encoded in-shader).
         let f = preview_texture_format();
-        assert!(f.is_srgb());
+        assert!(!f.is_srgb());
+        assert_eq!(f, crate::PreviewRenderer::output_format());
         let u = preview_texture_usage();
         assert!(u.contains(wgpu::TextureUsages::TEXTURE_BINDING));
     }

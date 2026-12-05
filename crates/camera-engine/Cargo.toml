@@ -20,3 +20,6 @@ v4l.workspace = true
 
 [dev-dependencies]
 pollster = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
