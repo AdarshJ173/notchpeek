@@ -12,6 +12,7 @@ pub mod decode;
 pub mod devices;
 pub mod formats;
 pub mod lut;
+pub mod preview;
 
 pub use controls::{
     CID_AUTO_WHITE_BALANCE, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO, CID_GAIN, CID_SHARPNESS,
@@ -22,4 +23,7 @@ pub use capture::{CameraHandle, CaptureConfig, FRAME_CHANNEL_DEPTH, VideoFrame, 
 pub use decode::{PixelLayout, decode_mjpg, nv12_to_rgb24, yuyv_to_rgb24};
 pub use devices::{camera_count, list_cameras, open_v4l_device, preview_texture_format, preview_texture_usage};
 pub use formats::{CaptureFormat, MIN_RAW_FPS, MJPG_FOURCC, RAW_FOURCCS, enumerate_device_formats, negotiate};
-pub use lut::{max_abs_diff_from_identity, parse_cube_lut, Lut};
+pub use lut::{Lut, f32_to_f16_bits, max_abs_diff_from_identity, parse_cube_lut, upload_lut_3d};
+pub use preview::{
+    GradeParams, InputLayout, PREVIEW_GRADE_WGSL, PreviewRenderer, validate_preview_shader,
+};

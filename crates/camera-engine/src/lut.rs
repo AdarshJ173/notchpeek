@@ -145,6 +145,112 @@ pub fn bundled_lut_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/luts")
 }
 
+/// Convert an `f32` in (roughly) `[0, 1]` to IEEE-754 binary16 bits.
+///
+/// Round-to-nearest-even for the normal range; saturates overflow to max
+/// finite, flushes tiny subnormals to zero. NaN maps to a quiet NaN bit
+/// pattern, infinities saturate to max finite (LUT tables never hold them,
+/// but the converter must not produce trap values).
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ff_ff;
+    if exp == 0xff {
+        // Inf/NaN: preserve NaN payload bit, else saturate.
+        return if mant == 0 { sign | 0x7b_ff } else { sign | 0x7e_00 };
+    }
+    let e = exp - 112; // rebias 127 -> 15
+    if e >= 31 {
+        return sign | 0x7b_ff; // saturate
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign; // flush to zero
+        }
+        // Subnormal: add hidden leading 1, shift into 10-bit mantissa.
+        let shifted = (mant | 0x80_00_00) >> (14 - e as u32);
+        // Round to nearest even on the dropped bits.
+        let drop_mask = (1u32 << (14 - e as u32)) - 1;
+        let dropped = mant & drop_mask;
+        let half = (14 - e as u32).saturating_sub(1);
+        let round = if dropped > (1u32 << half) {
+            1
+        } else if dropped == (1u32 << half) && (shifted & 1) == 1 {
+            1
+        } else {
+            0
+        };
+        return sign | ((shifted + round) as u16 & 0x3ff);
+    }
+    // Normal range with round-to-nearest-even.
+    let round_bit = (mant >> 12) & 1;
+    let sticky = mant & 0xfff;
+    let mut half_mant = (mant >> 13) as u16;
+    if sticky > 0x800 || (sticky == 0x800 && round_bit == 1) {
+        half_mant += 1;
+        if half_mant == 0x400 {
+            // Mantissa overflow carries into the exponent.
+            return sign | (((e + 1) as u16) << 10);
+        }
+    }
+    sign | ((e as u16) << 10) | (half_mant & 0x3ff)
+}
+
+/// Upload a [`Lut`] as a filterable `Rgba16Float` 3D texture (hardware
+/// trilinear via a `Linear` sampler in `preview_grade.wgsl`). Returns the
+/// texture and its default view.
+pub fn upload_lut_3d(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    lut: &Lut,
+    label: Option<&str>,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let size = lut.size as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label,
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut bytes = Vec::with_capacity(lut.data.len() * 8);
+    for px in &lut.data {
+        for c in px {
+            bytes.extend_from_slice(&f32_to_f16_bits(*c).to_le_bytes());
+        }
+        bytes.extend_from_slice(&f32_to_f16_bits(1.0).to_le_bytes());
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size * 8),
+            rows_per_image: Some(size),
+        },
+        wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +259,59 @@ mod tests {
         "TITLE \"t\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n\
          0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n\
          0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n"
+    }
+
+    #[test]
+    fn f16_known_bit_patterns() {
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert_eq!(f32_to_f16_bits(2.0), 0x4000);
+        // Saturates instead of producing inf trap values.
+        assert_eq!(f32_to_f16_bits(1e10), 0x7bff);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7bff);
+    }
+
+    #[test]
+    fn f16_round_trip_covers_lut_domain() {
+        // Every 8-bit LUT code value must survive f32->f16 with < 1 LSB error.
+        for i in 0..=255u32 {
+            let v = i as f32 / 255.0;
+            let half = f32_to_f16_bits(v);
+            let back = half_to_f32_ref(half);
+            assert!(
+                (back - v).abs() < 0.002,
+                "code {i}: {v} -> {half:#x} -> {back}"
+            );
+        }
+    }
+
+    /// Reference half->f32 (test-only; trusted straightforward expansion).
+    fn half_to_f32_ref(h: u16) -> f32 {
+        let sign = ((h >> 15) & 1) as u32;
+        let exp = ((h >> 10) & 0x1f) as u32;
+        let mant = (h & 0x3ff) as u32;
+        let bits = if exp == 0 {
+            if mant == 0 {
+                sign << 31
+            } else {
+                // Subnormal: normalize.
+                let mut e = 127 - 14;
+                let mut m = mant;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3ff;
+                (sign << 31) | (e << 23) | (m << 13)
+            }
+        } else if exp == 0x1f {
+            (sign << 31) | (0xff << 23) | (mant << 13)
+        } else {
+            (sign << 31) | ((exp + 112) << 23) | (mant << 13)
+        };
+        f32::from_bits(bits)
     }
 
     #[test]
