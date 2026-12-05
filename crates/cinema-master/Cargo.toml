@@ -1,0 +1,16 @@
+[package]
+name = "cinema-master"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core-state.workspace = true
+ort.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+biquad.workspace = true
+ebur128.workspace = true
+nnnoiseless.workspace = true
+naga.workspace = true
+directories.workspace = true
+serde.workspace = true

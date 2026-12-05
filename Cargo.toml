@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-state",
+    "crates/overlay-notch",
+    "crates/speech-align",
+    "crates/camera-engine",
+    "crates/cinema-master",
+    "crates/app-ui",
+]
+
+# M1: ONE shared, verified-compatible version matrix.
+# GPU/UI core: wgpu 30.x is required by BOTH egui-wgpu 0.38 and glyphon 0.12,
+# and winit 0.30.13 is required by egui-winit/egui-wgpu 0.38. Verified by
+# compiling real cross-crate uses (see overlay-notch + app-ui) and by the
+# single wgpu entry in Cargo.lock.
+[workspace.dependencies]
+wgpu = "30.0.2"
+winit = "0.30.13"
+egui = "0.38.0"
+egui-wgpu = "0.38.0"
+egui-winit = "0.38.0"
+glyphon = "0.12.0"
+naga = { version = "30", features = ["wgsl-in"] }
+
+ort = "2.0.0-rc.15"
+cpal = "0.18.2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+nokhwa = "0.10.11"
+v4l = "0.14.0"
+ringbuf = "0.6.0"
+crossbeam-channel = "0.5.17"
+parking_lot = "0.13.0"
+rubato = "5.1.0"
+hound = "3.5.1"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+directories = "6.0.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["stream", "rustls"] }
+tokio = { version = "1.54.1", features = ["full"] }
+biquad = "0.6.0"
+ebur128 = "0.1.11"
+nnnoiseless = "0.5.2"
+smithay-client-toolkit = "0.21.1"
+windows-sys = "0.101.0"
+
+core-state = { path = "crates/core-state" }
+overlay-notch = { path = "crates/overlay-notch" }
+speech-align = { path = "crates/speech-align" }
+camera-engine = { path = "crates/camera-engine" }
+cinema-master = { path = "crates/cinema-master" }
+
+[profile.release]
+lto = "thin"
+opt-level = 3
+codegen-units = 1

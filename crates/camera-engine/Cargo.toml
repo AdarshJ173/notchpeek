@@ -1,0 +1,14 @@
+[package]
+name = "camera-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core-state.workspace = true
+wgpu.workspace = true
+nokhwa.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "speech-align"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core-state.workspace = true
+cpal.workspace = true
+ringbuf.workspace = true
+rubato.workspace = true
+ort.workspace = true
+hound.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
