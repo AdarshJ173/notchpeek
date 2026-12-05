@@ -19,6 +19,26 @@ pub struct FaceBox {
     pub h: f32,
 }
 
+/// Intersection-over-union of two center-form boxes (0..1). Used by P4 to
+/// decide when a tracked face moved enough to re-run the restorer.
+pub fn iou(a: FaceBox, b: FaceBox) -> f32 {
+    let ax0 = a.cx - a.w / 2.0;
+    let ay0 = a.cy - a.h / 2.0;
+    let ax1 = a.cx + a.w / 2.0;
+    let ay1 = a.cy + a.h / 2.0;
+    let bx0 = b.cx - b.w / 2.0;
+    let by0 = b.cy - b.h / 2.0;
+    let bx1 = b.cx + b.w / 2.0;
+    let by1 = b.cy + b.h / 2.0;
+    let inter = (ax1.min(bx1) - ax0.max(bx0)).max(0.0) * (ay1.min(by1) - ay0.max(by0)).max(0.0);
+    let union = a.w * a.h + b.w * b.h - inter;
+    if union <= 0.0 {
+        0.0
+    } else {
+        (inter / union).clamp(0.0, 1.0)
+    }
+}
+
 /// Exponential moving average over face boxes: suppresses per-frame
 /// detector jitter. `alpha` is the update rate (0.35 tracks a moving head
 /// without lagging; lower is stickier).
@@ -131,6 +151,144 @@ pub fn apply_face_blend(
     s
 }
 
+
+use std::path::Path;
+
+use crate::providers::build_session;
+use crate::registry::ModelRegistry;
+use crate::tiling::upscale_lanczos3;
+
+/// UltraFace RFB-640 priors: the exact anchor schedule from the upstream
+/// detector (`fd_config.define_img_size(640)` + `generate_priors`):
+/// feature maps [80,40,20,10]×[60,30,15,8] with min-boxes
+/// [[10,16,24],[32,48],[64,96],[128,192,256]], clamped to 0..1.
+/// Count: (4800·3 + 1200·2 + 300·2 + 80·3) = 17640, matching the export.
+pub fn ultraface_priors() -> Vec<[f32; 4]> {
+    let fm_w = [80u32, 40, 20, 10];
+    let fm_h = [60u32, 30, 15, 8];
+    let min_boxes: [&[f32]; 4] = [
+        &[10.0, 16.0, 24.0],
+        &[32.0, 48.0],
+        &[64.0, 96.0],
+        &[128.0, 192.0, 256.0],
+    ];
+    let mut priors = Vec::with_capacity(17640);
+    for l in 0..4 {
+        let scale_w = 640.0 / fm_w[l] as f32;
+        let scale_h = 480.0 / fm_h[l] as f32;
+        for j in 0..fm_h[l] {
+            for i in 0..fm_w[l] {
+                let cx = (i as f32 + 0.5) / scale_w;
+                let cy = (j as f32 + 0.5) / scale_h;
+                for &s in min_boxes[l] {
+                    priors.push([
+                        cx.clamp(0.0, 1.0),
+                        cy.clamp(0.0, 1.0),
+                        (s / 640.0).clamp(0.0, 1.0),
+                        (s / 480.0).clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+        }
+    }
+    priors
+}
+
+/// Greedy NMS over center-form boxes (IoU > 0.4 suppressed).
+pub fn nms(mut boxes: Vec<(FaceBox, f32)>) -> Vec<(FaceBox, f32)> {
+    use FaceBox;
+    fn corners(b: &FaceBox) -> (f32, f32, f32, f32) {
+        (b.cx - b.w / 2.0, b.cy - b.h / 2.0, b.cx + b.w / 2.0, b.cy + b.h / 2.0)
+    }
+    boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    let mut kept: Vec<(FaceBox, f32)> = Vec::new();
+    'outer: for (b, s) in boxes {
+        let (x0, y0, x1, y1) = corners(&b);
+        for kb in kept.iter() {
+            let (kx0, ky0, kx1, ky1) = corners(&kb.0);
+            let inter = (x1.min(kx1) - x0.max(kx0)).max(0.0)
+                * (y1.min(ky1) - y0.max(ky0)).max(0.0);
+            let union = b.w * b.h + kb.0.w * kb.0.h - inter;
+            if union > 0.0 && inter / union > 0.4 {
+                continue 'outer;
+            }
+        }
+        kept.push((b, s));
+    }
+    kept
+}
+
+/// Run UltraFace when its file is ready. `rgb` is RGB triplets
+/// (`w*h*3` bytes, NOT RGBA). Returns normalized boxes.
+/// Shape-gated: scores `[1,N,2]`, boxes `[1,N,4]` with N >= 1.
+pub fn ultraface_detect(rgb: &[u8], w: u32, h: u32) -> Result<Vec<FaceBox>, String> {
+    use FaceBox;
+    let path = ModelRegistry::model_path("ultraface_rfb640")?;
+    let mut session = build_session(Path::new(&path))?;
+    // Upstream preprocessing: resize to 640x480, then (x − 127) / 128.
+    let rgb_f: Vec<f32> = rgb.iter().map(|b| f32::from(*b) / 255.0).collect();
+    let small = upscale_lanczos3(&rgb_f, w, h, 640, 480);
+    let mut chw = vec![0.0f32; 3 * 480 * 640];
+    for y in 0..480 {
+        for x in 0..640 {
+            for c in 0..3 {
+                let v = small[(y * 640 + x) * 3 + c];
+                chw[(c * 480 + y) * 640 + x] = (v * 255.0 - 127.0) / 128.0;
+            }
+        }
+    }
+    let out_names: Vec<String> = session
+        .outputs()
+        .iter()
+        .map(|o| o.name().to_string())
+        .collect();
+    let tensor = ort::value::Tensor::from_array(([1usize, 3, 480, 640], chw))
+        .map_err(|e| format!("ultraface tensor: {e}"))?;
+    let outs = session
+        .run(ort::inputs![tensor])
+        .map_err(|e| format!("ultraface run: {e}"))?;
+    // Find score/box outputs by rank (robust to export renames).
+    let mut scores: Option<Vec<f32>> = None;
+    let mut n_boxes = 0usize;
+    let mut boxes_raw: Option<Vec<f32>> = None;
+    for name in &out_names {
+        let (shape, data) = outs[name.as_str()]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("ultraface out {name}: {e}"))?;
+        let dims = shape.to_vec();
+        if dims.len() == 3 && dims[2] == 2 {
+            scores = Some(data.to_vec());
+            n_boxes = dims[1] as usize;
+        } else if dims.len() == 3 && dims[2] == 4 {
+            boxes_raw = Some(data.to_vec());
+            n_boxes = n_boxes.max(dims[1] as usize);
+        }
+    }
+    drop(outs);
+    drop(session);
+    let (scores, boxes_raw) = match (scores, boxes_raw) {
+        (Some(s), Some(b)) => (s, b),
+        _ => return Err("ultraface: scores/boxes not found".to_string()),
+    };
+    let priors = ultraface_priors();
+    let n = n_boxes.min(priors.len()).min(scores.len() / 2);
+    let mut dets = Vec::new();
+    for i in 0..n {
+        let face_score = scores[i * 2 + 1];
+        if face_score < 0.7 {
+            continue;
+        }
+        let p = priors[i];
+        // Center-form decode, variances 0.1 / 0.2 (upstream convention).
+        // Returns center-form boxes (cx, cy = center).
+        let cx = p[0] + boxes_raw[i * 4] * 0.1 * p[2];
+        let cy = p[1] + boxes_raw[i * 4 + 1] * 0.1 * p[3];
+        let bw = (boxes_raw[i * 4 + 2] * 0.2).exp() * p[2];
+        let bh = (boxes_raw[i * 4 + 3] * 0.2).exp() * p[3];
+        dets.push((FaceBox { cx, cy, w: bw, h: bh }, face_score));
+    }
+    Ok(nms(dets).into_iter().map(|(b, _)| b).collect())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +355,25 @@ mod tests {
         let mask = vec![0.5f32; 8 * 8];
         apply_face_blend(&mut base, &restored, &mask, 1.0);
         assert!(base.as_chunks::<4>().0.iter().all(|px| px[0] == (255.0f32 * 0.175).round() as u8));
+    }
+    #[test]
+    fn ultraface_priors_match_export() {
+        let p = super::ultraface_priors();
+        // (4800·3 + 1200·2 + 300·2 + 80·3) anchors, matching the
+        // version-RFB-640 export's 17640 [1,N,2]/[1,N,4] outputs.
+        assert_eq!(p.len(), 17640);
+        assert!(p.iter().all(|b| b.iter().all(|v| (0.0..=1.0).contains(v))));
+    }
+
+    #[test]
+    fn nms_keeps_best_of_overlapping_pair() {
+        // Center-form: a and b overlap heavily, c is far away.
+        let a = FaceBox { cx: 0.25, cy: 0.25, w: 0.3, h: 0.3 };
+        let b = FaceBox { cx: 0.27, cy: 0.25, w: 0.3, h: 0.3 };
+        let c = FaceBox { cx: 0.8, cy: 0.8, w: 0.2, h: 0.2 };
+        let kept = nms(vec![(a, 0.9), (b, 0.8), (c, 0.95)]);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|(k, _)| *k == c));
+        assert!(kept.iter().any(|(k, _)| *k == a));
     }
 }

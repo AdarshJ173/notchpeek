@@ -17,6 +17,7 @@ use std::time::Instant;
 use crossbeam_channel::Sender;
 
 use crate::audio::{MasterOptions, master_audio};
+use crate::face::ultraface_detect;
 use crate::gpu::{
     PreparedPass, mean_luma_rgba8, uniform_bokeh, uniform_denoise, uniform_finish,
 };
@@ -567,138 +568,6 @@ fn depth_map_run(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     Ok(big.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect())
 }
 
-/// UltraFace RFB-640 priors: the exact anchor schedule from the upstream
-/// detector (`fd_config.define_img_size(640)` + `generate_priors`):
-/// feature maps [80,40,20,10]×[60,30,15,8] with min-boxes
-/// [[10,16,24],[32,48],[64,96],[128,192,256]], clamped to 0..1.
-/// Count: (4800·3 + 1200·2 + 300·2 + 80·3) = 17640, matching the export.
-fn ultraface_priors() -> Vec<[f32; 4]> {
-    let fm_w = [80u32, 40, 20, 10];
-    let fm_h = [60u32, 30, 15, 8];
-    let min_boxes: [&[f32]; 4] = [
-        &[10.0, 16.0, 24.0],
-        &[32.0, 48.0],
-        &[64.0, 96.0],
-        &[128.0, 192.0, 256.0],
-    ];
-    let mut priors = Vec::with_capacity(17640);
-    for l in 0..4 {
-        let scale_w = 640.0 / fm_w[l] as f32;
-        let scale_h = 480.0 / fm_h[l] as f32;
-        for j in 0..fm_h[l] {
-            for i in 0..fm_w[l] {
-                let cx = (i as f32 + 0.5) / scale_w;
-                let cy = (j as f32 + 0.5) / scale_h;
-                for &s in min_boxes[l] {
-                    priors.push([
-                        cx.clamp(0.0, 1.0),
-                        cy.clamp(0.0, 1.0),
-                        (s / 640.0).clamp(0.0, 1.0),
-                        (s / 480.0).clamp(0.0, 1.0),
-                    ]);
-                }
-            }
-        }
-    }
-    priors
-}
-
-/// Greedy NMS over center-form boxes (IoU > 0.4 suppressed).
-fn nms(mut boxes: Vec<(crate::face::FaceBox, f32)>) -> Vec<(crate::face::FaceBox, f32)> {
-    use crate::face::FaceBox;
-    fn corners(b: &FaceBox) -> (f32, f32, f32, f32) {
-        (b.cx - b.w / 2.0, b.cy - b.h / 2.0, b.cx + b.w / 2.0, b.cy + b.h / 2.0)
-    }
-    boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    let mut kept: Vec<(crate::face::FaceBox, f32)> = Vec::new();
-    'outer: for (b, s) in boxes {
-        let (x0, y0, x1, y1) = corners(&b);
-        for kb in kept.iter() {
-            let (kx0, ky0, kx1, ky1) = corners(&kb.0);
-            let inter = (x1.min(kx1) - x0.max(kx0)).max(0.0)
-                * (y1.min(ky1) - y0.max(ky0)).max(0.0);
-            let union = b.w * b.h + kb.0.w * kb.0.h - inter;
-            if union > 0.0 && inter / union > 0.4 {
-                continue 'outer;
-            }
-        }
-        kept.push((b, s));
-    }
-    kept
-}
-
-/// Run UltraFace when its file is ready. `rgb` is RGB triplets
-/// (`w*h*3` bytes, NOT RGBA). Returns normalized boxes.
-/// Shape-gated: scores `[1,N,2]`, boxes `[1,N,4]` with N >= 1.
-fn ultraface_detect(rgb: &[u8], w: u32, h: u32) -> Result<Vec<crate::face::FaceBox>, String> {
-    use crate::face::FaceBox;
-    let path = ModelRegistry::model_path("ultraface_rfb640")?;
-    let mut session = build_session(Path::new(&path))?;
-    // Upstream preprocessing: resize to 640x480, then (x − 127) / 128.
-    let rgb_f: Vec<f32> = rgb.iter().map(|b| f32::from(*b) / 255.0).collect();
-    let small = upscale_lanczos3(&rgb_f, w, h, 640, 480);
-    let mut chw = vec![0.0f32; 3 * 480 * 640];
-    for y in 0..480 {
-        for x in 0..640 {
-            for c in 0..3 {
-                let v = small[(y * 640 + x) * 3 + c];
-                chw[(c * 480 + y) * 640 + x] = (v * 255.0 - 127.0) / 128.0;
-            }
-        }
-    }
-    let out_names: Vec<String> = session
-        .outputs()
-        .iter()
-        .map(|o| o.name().to_string())
-        .collect();
-    let tensor = ort::value::Tensor::from_array(([1usize, 3, 480, 640], chw))
-        .map_err(|e| format!("ultraface tensor: {e}"))?;
-    let outs = session
-        .run(ort::inputs![tensor])
-        .map_err(|e| format!("ultraface run: {e}"))?;
-    // Find score/box outputs by rank (robust to export renames).
-    let mut scores: Option<Vec<f32>> = None;
-    let mut n_boxes = 0usize;
-    let mut boxes_raw: Option<Vec<f32>> = None;
-    for name in &out_names {
-        let (shape, data) = outs[name.as_str()]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| format!("ultraface out {name}: {e}"))?;
-        let dims = shape.to_vec();
-        if dims.len() == 3 && dims[2] == 2 {
-            scores = Some(data.to_vec());
-            n_boxes = dims[1] as usize;
-        } else if dims.len() == 3 && dims[2] == 4 {
-            boxes_raw = Some(data.to_vec());
-            n_boxes = n_boxes.max(dims[1] as usize);
-        }
-    }
-    drop(outs);
-    drop(session);
-    let (scores, boxes_raw) = match (scores, boxes_raw) {
-        (Some(s), Some(b)) => (s, b),
-        _ => return Err("ultraface: scores/boxes not found".to_string()),
-    };
-    let priors = ultraface_priors();
-    let n = n_boxes.min(priors.len()).min(scores.len() / 2);
-    let mut dets = Vec::new();
-    for i in 0..n {
-        let face_score = scores[i * 2 + 1];
-        if face_score < 0.7 {
-            continue;
-        }
-        let p = priors[i];
-        // Center-form decode, variances 0.1 / 0.2 (upstream convention).
-        // Returns center-form boxes (cx, cy = center).
-        let cx = p[0] + boxes_raw[i * 4] * 0.1 * p[2];
-        let cy = p[1] + boxes_raw[i * 4 + 1] * 0.1 * p[3];
-        let bw = (boxes_raw[i * 4 + 2] * 0.2).exp() * p[2];
-        let bh = (boxes_raw[i * 4 + 3] * 0.2).exp() * p[3];
-        dets.push((FaceBox { cx, cy, w: bw, h: bh }, face_score));
-    }
-    Ok(nms(dets).into_iter().map(|(b, _)| b).collect())
-}
-
 // ---------------------------------------------------------------------------
 // MasterJob::run
 // ---------------------------------------------------------------------------
@@ -729,6 +598,28 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
         return Err("cancelled by user".to_string());
     }
     Ok(())
+}
+
+/// Detail-enhancement standby for P4: a sharpened copy of the frame used
+/// as the blend source when no neural restorer model is ready. Keeps the
+/// stage end to end (masked, ≤0.35 blend) with zero models.
+fn detail_standby(sr_rgb: &[u8], cw: u32, ch: u32) -> Vec<u8> {
+    let mut enh_f: Vec<f32> = sr_rgb.iter().map(|b| f32::from(*b) / 255.0).collect();
+    let enh3: Vec<f32> = enh_f
+        .as_chunks::<4>().0.iter()
+        .flat_map(|px| [px[0], px[1], px[2]])
+        .collect();
+    let mut enh3 = enh3;
+    detail_enhance(&mut enh3, cw, ch, 0.5);
+    for (k, px) in enh_f.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px[0] = enh3[k * 3];
+        px[1] = enh3[k * 3 + 1];
+        px[2] = enh3[k * 3 + 2];
+    }
+    enh_f
+        .iter()
+        .map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)
+        .collect()
 }
 
 struct PreparedStages {
@@ -857,6 +748,50 @@ impl MasterJob {
         let mut rgb = vec![0u8; frame_bytes];
         let t_video = Instant::now();
         let mut ema_face = crate::face::EmaBox::new(0.35);
+        // P4 helper: persistent face-restorer session (opened once per run)
+        // plus the restoration cache (restorer runs only on a new track,
+        // large motion, or every RESTORE_EVERY_N frames).
+        struct RestoreCache {
+            rest: Vec<f32>,
+            bx: crate::face::FaceBox,
+            age: u32,
+        }
+        let mut restorer = if self.options.face_strength > 0.0 {
+            match crate::restore::pick_restorer(&registry) {
+                Some(kind) => match crate::restore::FaceRestorer::open(kind) {
+                    Ok(r) => {
+                        let what = match kind {
+                            crate::restore::RestorerKind::CodeFormer => {
+                                "Face restorer: CodeFormer (w=0.8)"
+                            }
+                            crate::restore::RestorerKind::Gfpgan => {
+                                "Face restorer: GFPGAN v1.4"
+                            }
+                        };
+                        notices.push(what.to_string());
+                        Some(r)
+                    }
+                    Err(e) => {
+                        notices.push(format!(
+                            "face restorer session failed ({e}); detail standby"
+                        ));
+                        None
+                    }
+                },
+                None => {
+                    if registry.is_ready("ultraface_rfb640") {
+                        notices.push(
+                            "no restorer model (CodeFormer/GFPGAN): detail-enhance standby"
+                                .to_string(),
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut restore_cache: Option<RestoreCache> = None;
         // P1 helper: persistent Zero-DCE++ session for dark frames (opened
         // once per run, dropped after — VRAM-safe like every AI stage).
         let mut zdce = if registry.is_ready("zero_dce_pp") {
@@ -1099,8 +1034,8 @@ impl MasterJob {
             };
             send_progress(progress, "3/5 superres", done, total, t_video);
 
-            // P4: face recovery (UltraFace + EMA + CodeFormer/GFPGAN + blend
-            // cap) or passthrough.
+            // P4: face recovery (UltraFace + EMA + CodeFormer/GFPGAN with
+            // cached restores + ≤0.35 blend cap) or passthrough.
             let faced = if self.options.face_strength > 0.0
                 && registry.is_ready("ultraface_rfb640")
             {
@@ -1113,36 +1048,73 @@ impl MasterJob {
                     Ok(dets) => {
                         // Detector yields center-form boxes; EMA smooths them.
                         ema_face.update(dets.into_iter().next());
-                        // No restorer model in this build path (CodeFormer /
-                        // GFPGAN files are 300 MB+ and their exact export
-                        // layout is unverified): blend the best available
-                        // "restoration" — a detail-enhanced frame — so the
-                        // stage runs end to end and is clearly labeled.
                         if let Some(face) = ema_face.current() {
                             let mask = crate::face::feathered_ellipse_mask(
                                 cw, ch, face, 12.0,
                             );
-                            // Detail pass on the whole frame as the
-                            // enhancement source (restorer standby).
-                            let mut enh_f: Vec<f32> =
-                                sr_rgb.iter().map(|b| f32::from(*b) / 255.0).collect();
-                            let enh3: Vec<f32> = enh_f
-                                .as_chunks::<4>().0.iter()
-                                .flat_map(|px| [px[0], px[1], px[2]])
-                                .collect();
-                            let mut enh3 = enh3;
-                            detail_enhance(&mut enh3, cw, ch, 0.5);
-                            for (k, px) in
-                                enh_f.as_chunks_mut::<4>().0.iter_mut().enumerate()
-                            {
-                                px[0] = enh3[k * 3];
-                                px[1] = enh3[k * 3 + 1];
-                                px[2] = enh3[k * 3 + 2];
-                            }
-                            let enh_u8: Vec<u8> = enh_f
-                                .iter()
-                                .map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8)
-                                .collect();
+                            // Enhancement source: neural restorer (cached)
+                            // when a model is up, else the detail standby.
+                            let enh_u8: Vec<u8> = match restorer.as_mut() {
+                                Some(r) => {
+                                    let need = match &restore_cache {
+                                        None => true,
+                                        Some(c) => {
+                                            c.age
+                                                >= crate::restore::RESTORE_EVERY_N
+                                                || crate::face::iou(c.bx, face)
+                                                    < crate::restore::RESTORE_IOU_MIN
+                                        }
+                                    };
+                                    if need {
+                                        let rgb01: Vec<f32> = sr_rgb
+                                            .as_chunks::<4>().0.iter()
+                                            .flat_map(|px| {
+                                                [
+                                                    f32::from(px[0]) / 255.0,
+                                                    f32::from(px[1]) / 255.0,
+                                                    f32::from(px[2]) / 255.0,
+                                                ]
+                                            })
+                                            .collect();
+                                        let rect =
+                                            crate::restore::face_crop_rect(cw, ch, face);
+                                        let crop =
+                                            crate::restore::crop_512(&rgb01, cw, ch, rect);
+                                        match r.restore(&crop) {
+                                            Ok(rest) => {
+                                                restore_cache = Some(RestoreCache {
+                                                    rest,
+                                                    bx: face,
+                                                    age: 0,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                notices.push(format!(
+                                                    "face restore failed ({e}); detail standby"
+                                                ));
+                                                restorer = None;
+                                            }
+                                        }
+                                    }
+                                    match restore_cache.as_mut() {
+                                        Some(c) => {
+                                            c.age += 1;
+                                            // Paste the cached restoration at
+                                            // the CURRENT box (tracks drift
+                                            // between re-runs).
+                                            let rect =
+                                                crate::restore::face_crop_rect(cw, ch, face);
+                                            let mut full = sr_rgb.clone();
+                                            crate::restore::paste_crop(
+                                                &mut full, &c.rest, cw, rect,
+                                            );
+                                            full
+                                        }
+                                        None => detail_standby(&sr_rgb, cw, ch),
+                                    }
+                                }
+                                None => detail_standby(&sr_rgb, cw, ch),
+                            };
                             let mut out = sr_rgb.clone();
                             crate::face::apply_face_blend(
                                 &mut out,
@@ -1366,15 +1338,6 @@ mod tests {
         eprintln!("M5 encoder pick on host: {name} {args:?}");
     }
 
-    #[test]
-    fn ultraface_priors_match_export() {
-        let p = ultraface_priors();
-        // (4800·3 + 1200·2 + 300·2 + 80·3) anchors, matching the
-        // version-RFB-640 export's 17640 [1,N,2]/[1,N,4] outputs.
-        assert_eq!(p.len(), 17640);
-        assert!(p.iter().all(|b| b.iter().all(|v| (0.0..=1.0).contains(v))));
-    }
-
     /// Runs the REAL tiled Real-ESRGAN x2 path when `LENSPEAK_ESRGAN`
     /// points at the model file; skips otherwise so CI stays hermetic.
     /// The file is installed into the registry's model dir first (exactly
@@ -1417,16 +1380,4 @@ mod tests {
         assert_eq!(up, up2, "same input must give bit-identical output");
     }
 
-    #[test]
-    fn nms_keeps_best_of_overlapping_pair() {
-        use crate::face::FaceBox;
-        // Center-form: a and b overlap heavily, c is far away.
-        let a = FaceBox { cx: 0.25, cy: 0.25, w: 0.3, h: 0.3 };
-        let b = FaceBox { cx: 0.27, cy: 0.25, w: 0.3, h: 0.3 };
-        let c = FaceBox { cx: 0.8, cy: 0.8, w: 0.2, h: 0.2 };
-        let kept = nms(vec![(a, 0.9), (b, 0.8), (c, 0.95)]);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.iter().any(|(k, _)| *k == c));
-        assert!(kept.iter().any(|(k, _)| *k == a));
-    }
 }
