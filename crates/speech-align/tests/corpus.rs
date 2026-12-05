@@ -337,9 +337,10 @@ fn run_once(
         let live = piece.is_some();
         let decision = vad.process_frame(&frame).expect("vad runs");
         let energy = energy_of_dbfs(dbfs_of_rms(rms_of(&frame)));
-        if live {
-            runner.push_audio(&frame);
-        }
+        // Always push (speech, then trailing silence): the worker's hops
+        // and VAD-endpoint need fresh audio to flush the final phrase.
+        // `live` only gates the VAD speaking flag, never the audio.
+        let _ = runner.push_audio(&frame);
         let mut fresh: Vec<String> = Vec::new();
         let log_events = std::env::var("LENSPEAK_CORPUS_EVENTS").is_ok();
         for ev in runner.drain_events() {

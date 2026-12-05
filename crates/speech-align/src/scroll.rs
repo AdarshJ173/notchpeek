@@ -253,13 +253,17 @@ impl ScrollDriver {
                         trimmed += 1;
                         decision = self.aligner.feed(&new_tokens[trimmed..]);
                     }
-                    // Short evidence must be exact: a 1-2 token fuzzy match
-                    // (e.g. a trimmed single "will" hitting script "while")
-                    // can otherwise jump the cursor on near-nothing. Roll
-                    // those back to a hold; exact singles still confirm.
+                    // Short evidence must be exact and near: a 1-2 token
+                    // fuzzy match (e.g. a trimmed single "will" hitting
+                    // script "while") can otherwise jump the cursor on
+                    // near-nothing — and even an exact single ("on") may
+                    // lock onto a repeated word far ahead of speech. Roll
+                    // those back to a hold; later evidence carries forward.
+                    let used_len = new_tokens.len() - trimmed;
                     if decision.kind == AlignKind::Advanced
-                        && new_tokens.len() - trimmed < 3
-                        && decision.confidence < 0.99
+                        && used_len < 3
+                        && (decision.confidence < 0.99
+                            || decision.cursor.saturating_sub(before) > 3)
                     {
                         self.aligner.set_cursor(before);
                         decision = AlignDecision {
@@ -578,6 +582,33 @@ mod tests {
         // The exact word still confirms.
         d.update(0.5, 0.9, true, &toks(&["while"]));
         assert!(d.confirmed_cursor() > before);
+    }
+
+    #[test]
+    fn final_flush_with_misheard_head_converges_the_tail() {
+        use crate::asr::StableTokenFilter;
+        // Tail of the script; cursor parked just before "voice".
+        let mut d = ScrollDriver::new(
+            Script::from_text("speak the final line with steady pace and clear voice good luck goodbye", 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        d.aligner_mut().set_cursor(9);
+        d.set_mode(ScrollEngine::VoiceLockedAsr);
+        let mut f = StableTokenFilter::new();
+        // Prime the agreement window the way prior hops would.
+        for p in [&["with", "steady", "pace"][..], &["steady", "pace", "and"][..]] {
+            let toks: Vec<String> = p.iter().map(|s| s.to_string()).collect();
+            let stable = f.push(&toks, 0.7, false);
+            d.update(0.5, 0.9, true, &stable);
+        }
+        assert_eq!(d.confirmed_cursor(), 9);
+        // Endpoint partial: misheard head, true tail, phrase-final.
+        let toks = toks(&["with", "stabby", "face", "and", "clear", "voice"]);
+        let stable = f.push(&toks, 0.76, true);
+        d.update(0.5, 0.9, true, &stable);
+        assert_eq!(d.confirmed_cursor(), 10, "final flush must confirm voice, stable={stable:?}");
     }
 
     #[test]
