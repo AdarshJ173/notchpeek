@@ -1553,11 +1553,10 @@ mod tests {
             f.push(&toks(&["quick", "RED", "fox", "jumped", "over"]), 0.9, false),
             toks(&["over"])
         );
-        // Recovery forwards genuinely new twice-sighted tokens (deduped).
-        assert_eq!(
-            f.push(&toks(&["brown", "fox", "jumped", "over", "the"]), 0.9, false),
-            toks(&["over"])
-        );
+        // Recovery: "over" already flowed at the revision; nothing new yet.
+        assert!(f
+            .push(&toks(&["brown", "fox", "jumped", "over", "the"]), 0.9, false)
+            .is_empty());
         assert!(f
             .push(&toks(&["the", "quick", "brown", "fox", "jumped", "over", "the", "lazy"]), 0.9, false)
             .is_empty());
