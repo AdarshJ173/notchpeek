@@ -36,4 +36,6 @@ pub use renderer::{PillRenderer, PillUniforms};
 pub use scroll::SpringScroller;
 pub use shader::{NOTCH_PILL_WGSL, TOP_FADE_PX};
 pub use text::{ScriptLine, VisibleLine};
-pub use windowing::{CompositorKind, HYPRALAND_HINT, WindowingBackend, WakeSlot, detect_backend};
+pub use windowing::{
+    CompositorKind, HYPRALAND_HINT, WakeSlot, WindowingBackend, detect_backend, resolve_backend,
+};

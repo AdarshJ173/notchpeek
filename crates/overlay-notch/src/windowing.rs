@@ -553,6 +553,17 @@ fn finish_capture(device: &wgpu::Device, cap: PendingCapture) {
         }
     }
     let _ = std::fs::write(&cap.path, ppm);
+    // Alpha channel alongside (PGM): proves the SDF edge, rounded corners
+    // and 24px top fade are really transparent outside the pill.
+    let alpha_path = format!("{}.alpha.pgm", cap.path.trim_end_matches(".ppm"));
+    let mut pgm = format!("P5\n{} {}\n255\n", cap.width, cap.height).into_bytes();
+    for y in 0..cap.height {
+        let row = (y * cap.padded) as usize;
+        for x in 0..cap.width {
+            pgm.push(data[row + (x * 4) as usize + 3]);
+        }
+    }
+    let _ = std::fs::write(&alpha_path, pgm);
 }
 
 impl ApplicationHandler for FallbackApp {
