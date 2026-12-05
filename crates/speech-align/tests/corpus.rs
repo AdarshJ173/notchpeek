@@ -232,6 +232,10 @@ fn build_corpus(
     if audio.is_empty() {
         return None;
     }
+    // Trailing pad: a real take ends with a beat of silence, giving the
+    // endpoint detector a clean drop and the final hops full coverage of
+    // the last words (no abrupt mid-word cut).
+    audio.extend(vec![0.0; 24_000]);
     // Background noise at 10 dB SNR (seeded, low-passed white). The
     // one-pole lowpass (alpha 0.15) has a white-noise gain of
     // sqrt(0.15/1.85) ≈ 0.285 on top of uniform RMS 0.577, so the feed is
@@ -337,7 +341,11 @@ fn run_once(
             runner.push_audio(&frame);
         }
         let mut fresh: Vec<String> = Vec::new();
+        let log_events = std::env::var("LENSPEAK_CORPUS_EVENTS").is_ok();
         for ev in runner.drain_events() {
+            if log_events {
+                eprintln!("  ev t={audio_t:5.1}s conf={:.2} final={} {:?}", ev.confidence, ev.is_final, ev.text);
+            }
             fresh.extend(stable.push(
                 &ev.text.split_whitespace().map(|s| s.to_string()).collect::<Vec<_>>(),
                 ev.confidence,
