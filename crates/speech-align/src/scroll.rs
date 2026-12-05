@@ -61,6 +61,11 @@ const PACE_MIN_DT_SECS: f32 = 0.25;
 const PACE_MIN_WPM: f32 = 40.0;
 const PACE_MAX_WPM: f32 = 380.0;
 
+/// Consecutive confirming-less feeds (with tokens, VAD open) that declare
+/// an ad-lib stall: the speaker is talking but nothing script-like is
+/// heard, so the predictor holds instead of drifting ahead.
+const STALL_FREEZE_FEEDS: usize = 3;
+
 impl PaceEstimator {
     fn new(initial_wpm: f32) -> Self {
         Self {
@@ -116,6 +121,10 @@ pub struct ScrollDriver {
     wpm: f32,
     frac_pos: f32,
     estimator: PaceEstimator,
+    /// Consecutive token-feeds without any cursor advance (ad-lib stall
+    /// detector). At the threshold the predictor freezes until the next
+    /// confirmation; silence resets it.
+    stalled_feeds: usize,
     last_emitted: Option<(usize, bool)>,
 }
 
@@ -130,6 +139,7 @@ impl ScrollDriver {
             wpm: wpm.max(1.0),
             frac_pos: 0.0,
             estimator: PaceEstimator::new(wpm),
+            stalled_feeds: 0,
             last_emitted: None,
         }
     }
@@ -195,7 +205,9 @@ impl ScrollDriver {
     /// the next confirmation can always land), and every feed re-anchors
     /// it: advances snap forward, snap-backs pull back, unconfirmed feeds
     /// cap the lead at one word past confirmed. Silence freezes prediction
-    /// on the next tick.
+    /// on the next tick; so does a run of token-feeds with no confirmation
+    /// (ad-lib stall: the speaker is talking but nothing script-like is
+    /// heard).
     pub fn update(
         &mut self,
         dt_secs: f32,
@@ -211,7 +223,11 @@ impl ScrollDriver {
         match self.mode {
             ScrollEngine::VoiceLockedAsr => {
                 self.estimator.tick(dt, speaking);
-                if speaking {
+                if !speaking {
+                    self.stalled_feeds = 0;
+                }
+                let stalled = self.stalled_feeds >= STALL_FREEZE_FEEDS;
+                if speaking && !stalled {
                     self.frac_pos += self.estimator.wpm() / 60.0 * dt;
                 }
                 // Never predict past what the aligner window can still see:
@@ -239,12 +255,15 @@ impl ScrollDriver {
                     self.estimator.observe(before, after, decision.kind);
                     match decision.kind {
                         AlignKind::Advanced => {
+                            self.stalled_feeds = 0;
                             self.frac_pos = self.frac_pos.max(after as f32);
                         }
                         AlignKind::SnappedBack => {
+                            self.stalled_feeds = 0;
                             self.frac_pos = after as f32;
                         }
                         AlignKind::Held => {
+                            self.stalled_feeds += 1;
                             let cap = after as f32 + 1.0;
                             if self.frac_pos > cap {
                                 self.frac_pos = cap;
@@ -445,6 +464,33 @@ mod tests {
             .update(0.5, 0.9, true, &toks(&["zzz", "qqq", "www"]))
             .is_none());
         assert_eq!(d.confirmed_cursor(), 5);
+    }
+
+    #[test]
+    fn ad_lib_stall_freezes_the_predictor() {
+        let mut d = ScrollDriver::new(
+            Script::from_text("alpha beta gamma\ndelta epsilon zeta\neta theta iota", 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        d.update(0.016, 0.0, false, &[]);
+        d.update(0.5, 0.9, true, &toks(&["alpha", "beta", "gamma"]));
+        assert_eq!(d.confirmed_cursor(), 3);
+        // Two unconfirming feeds: still predicting (lead grows, capped).
+        d.update(0.5, 0.9, true, &toks(&["zebra"]));
+        d.update(0.5, 0.9, true, &toks(&["xylophone"]));
+        let drifting = d.word_index();
+        assert!(drifting > 3, "predictor runs before the stall trips");
+        // Third strike: predictor freezes. Further ad-libs hold the display.
+        d.update(0.5, 0.9, true, &toks(&["quasar"]));
+        let frozen = d.word_index();
+        d.update(0.5, 0.9, true, &toks(&["blorpt"]));
+        d.update(0.5, 0.9, true, &toks(&["wobble"]));
+        assert_eq!(d.word_index(), frozen, "ad-lib stall must freeze the display");
+        assert_eq!(d.confirmed_cursor(), 3);
+        // Real confirmation unfreezes and snaps forward.
+        d.update(0.5, 0.9, true, &toks(&["delta", "epsilon"]));
+        assert!(d.confirmed_cursor() > 3);
     }
 
     #[test]

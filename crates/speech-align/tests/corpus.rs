@@ -318,6 +318,7 @@ fn run_once(
     let mut max_lead = 0usize;
     let mut false_jumps = 0usize;
     let mut max_spoken = 0usize;
+    let mut trace: Vec<(f32, usize, usize, usize, bool)> = Vec::new();
     let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
     let mut chunks = audio.chunks_exact(512);
     loop {
@@ -357,6 +358,13 @@ fn run_once(
         if confirmed > max_spoken + 2 {
             false_jumps += 1;
         }
+        trace.push((
+            samples as f32 * 512.0 / 16_000.0,
+            truth,
+            confirmed,
+            shown,
+            decision.speaking && live,
+        ));
         if confirmed < script_len && confirmed_at[confirmed].is_infinite() {
             confirmed_at[confirmed] = audio_t;
         }
@@ -376,6 +384,45 @@ fn run_once(
     for (t, i) in word_times {
         if *i < script_len && confirmed_at[*i].is_finite() {
             max_lag_ms = max_lag_ms.max(confirmed_at[*i] * 1000.0 - *t as f64 / 16.0);
+        }
+    }
+    // False-jump episodes: contiguous runs of confirmed > max_spoken + 2.
+    // (Spoken-max is tracked per sample below from the trace.)
+    let mut episodes: Vec<(f32, f32, usize, usize)> = Vec::new();
+    let mut open: Option<(f32, usize, usize)> = None;
+    let mut spoken_max = 0usize;
+    for (t, truth, conf, _, _) in &trace {
+        spoken_max = spoken_max.max(*truth);
+        if *conf > spoken_max + 2 {
+            let peak = conf.saturating_sub(spoken_max);
+            match &mut open {
+                Some((_, _, p)) => *p = (*p).max(peak),
+                None => open = Some((*t, *truth, peak)),
+            }
+        } else if let Some((start, start_truth, peak)) = open.take() {
+            episodes.push((start, *t, start_truth, peak));
+        }
+    }
+    if let Some((start, start_truth, peak)) = open {
+        episodes.push((start, trace.last().map(|s| s.0).unwrap_or(0.0), start_truth, peak));
+    }
+    if !episodes.is_empty() {
+        eprintln!("  false-jump episodes (start_s end_s truth_at_start peak_lead):");
+        for (a, b, truth, peak) in episodes.iter().take(12) {
+            eprintln!("    {a:6.1}s {b:6.1}s truth={truth:3} peak=+{peak}");
+        }
+        if episodes.len() > 12 {
+            eprintln!("    … and {} more", episodes.len() - 12);
+        }
+    }
+    // Decimated trace: one line per ~5 s (t truth confirmed shown speaking).
+    eprintln!("  trace t/true/conf/shown/spk:");
+    let mut last_bin = 0u64;
+    for (t, truth, conf, shown, spk) in &trace {
+        let bin = (*t / 5.0) as u64;
+        if bin != last_bin {
+            last_bin = bin;
+            eprintln!("    {t:6.1}s {truth:3} {conf:3} {shown:3} {}", if *spk { "spk" } else { "---" });
         }
     }
     RunMetrics {
