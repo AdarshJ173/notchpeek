@@ -22,7 +22,10 @@ pub use controls::{
     ExposureClamp, UvcSettings, apply_spec_defaults, apply_uvc_settings,
     clamp_manual_exposure, disable_dynamic_framerate, query_control_caps,
 };
-pub use capture::{CameraHandle, CaptureConfig, FRAME_CHANNEL_DEPTH, VideoFrame, start_capture};
+pub use capture::{
+    CameraHandle, CameraStats, CaptureConfig, FALLBACK_FPS_THRESHOLD, FALLBACK_WARMUP_FRAMES,
+    FRAME_CHANNEL_DEPTH, VideoFrame, pick_720p_fallback, start_capture,
+};
 pub use decode::{PixelLayout, decode_mjpg, nv12_to_rgb24, yuyv_to_rgb24};
 pub use devices::{camera_count, list_cameras, open_v4l_device, preview_texture_format, preview_texture_usage};
 pub use formats::{CaptureFormat, MIN_RAW_FPS, MJPG_FOURCC, RAW_FOURCCS, enumerate_device_formats, negotiate};
