@@ -22,10 +22,7 @@ use crate::gpu::{
 };
 use crate::providers::build_session;
 use crate::registry::ModelRegistry;
-use crate::tiling::{
-    accumulate_tile, detail_enhance, normalize_acc, plan_tiles, tile_size_for,
-    upscale_lanczos3,
-};
+use crate::tiling::{detail_enhance, upscale_lanczos3};
 use crate::wgsl::{FILM_FINISH_WGSL, OPTICAL_BOKEH_WGSL, TEMPORAL_DENOISE_WGSL};
 
 /// Bokeh strength presets (max circle-of-confusion radius in pixels at
@@ -702,75 +699,6 @@ fn ultraface_detect(rgb: &[u8], w: u32, h: u32) -> Result<Vec<crate::face::FaceB
     Ok(nms(dets).into_iter().map(|(b, _)| b).collect())
 }
 
-/// Tiled Real-ESRGAN x2 over an RGB f32 frame (0..1). Tiles of
-/// [`crate::tiling::tile_size_for`] with 16 px feather overlap.
-fn superres_tiled(
-    rgb: &[f32],
-    w: u32,
-    h: u32,
-    scale: u32,
-) -> Result<(Vec<f32>, u32, u32), String> {
-    let path = ModelRegistry::model_path("real_esrgan_x2")?;
-    let mut session = build_session(Path::new(&path))?;
-    let tile = tile_size_for(w, h);
-    let tiles = plan_tiles(w, h, tile, crate::tiling::TILE_OVERLAP);
-    let (ow, oh) = (w * scale, h * scale);
-    let mut acc = vec![0.0f32; (ow * oh * 3) as usize];
-    let mut weight = vec![0.0f32; (ow * oh) as usize];
-    for t in &tiles {
-        // Crop tile, CHW.
-        let mut chw = vec![0.0f32; (3 * t.w * t.h) as usize];
-        for y in 0..t.h {
-            for x in 0..t.w {
-                for c in 0..3 {
-                    let gi = (((t.y + y) * w + t.x + x) * 3 + c) as usize;
-                    chw[(c * t.h * t.w + y * t.w + x) as usize] = rgb[gi];
-                }
-            }
-        }
-        let out_name = session.outputs()[0].name().to_string();
-        let tensor = ort::value::Tensor::from_array((
-            [1usize, 3, t.h as usize, t.w as usize],
-            chw,
-        ))
-        .map_err(|e| format!("esrgan tensor: {e}"))?;
-        let outs = session
-            .run(ort::inputs![tensor])
-            .map_err(|e| format!("esrgan run: {e}"))?;
-        let (shape, data) = outs[out_name.as_str()]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| format!("esrgan output: {e}"))?;
-        let dims = shape.to_vec();
-        if dims.len() != 4 || dims[0] != 1 || dims[1] != 3 {
-            return Err(format!("esrgan: unexpected output {dims:?}"));
-        }
-        let (oh_t, ow_t) = (dims[2] as u32, dims[3] as u32);
-        // HWC tile at scale.
-        let data: Vec<f32> = data.to_vec();
-        let mut region = vec![0.0f32; (ow_t * oh_t * 3) as usize];
-        for y in 0..oh_t {
-            for x in 0..ow_t {
-                for c in 0..3 {
-                    region[((y * ow_t + x) * 3 + c) as usize] =
-                        data[(c * oh_t * ow_t + y * ow_t + x) as usize].clamp(0.0, 1.0);
-                }
-            }
-        }
-        drop(data);
-        let scaled = crate::tiling::Tile {
-            x: t.x * scale,
-            y: t.y * scale,
-            w: ow_t,
-            h: oh_t,
-        };
-        accumulate_tile(&mut acc, &mut weight, ow, oh, scaled, &region);
-        drop(outs);
-    }
-    drop(session);
-    normalize_acc(&mut acc, &weight, ow, oh);
-    Ok((acc, ow, oh))
-}
-
 // ---------------------------------------------------------------------------
 // MasterJob::run
 // ---------------------------------------------------------------------------
@@ -843,11 +771,19 @@ impl MasterJob {
         for name in registry.missing_models() {
             notices.push(format!("model {name} not downloaded — that stage degrades gracefully"));
         }
-        if !registry.is_ready("real_esrgan_x2") && self.options.superres != SuperRes::Off {
-            notices.push(
-                "Real-ESRGAN x2 not downloaded (SPAN x2 has no verified ONNX): Lanczos + detail fallback"
-                    .to_string(),
-            );
+        if self.options.superres == SuperRes::Times2 {
+            match crate::span::pick_backend(&registry) {
+                Some(crate::span::SrBackend::Span) => notices.push(
+                    "Super-resolution backend: SPAN x2 neural upscaling (tiled)".to_string(),
+                ),
+                Some(crate::span::SrBackend::Esrgan) => notices.push(
+                    "Super-resolution backend: Real-ESRGAN x2 neural upscaling (tiled)".to_string(),
+                ),
+                None => notices.push(
+                    "No SR model downloaded (SPAN x2 / Real-ESRGAN x2): Lanczos + detail fallback"
+                        .to_string(),
+                ),
+            }
         }
         if self.options.bokeh != BokehMode::Off
             && !registry.is_ready("depth_anything_v2_small")
@@ -882,11 +818,26 @@ impl MasterJob {
         let mut decoder = start_decode(&self.input_video)?;
         let (mut enc_child, mut enc_stdin) =
             start_encode(&tmp_video, vw, vh, fps, &enc_args)?;
-        // When superres is on, the encoded size differs; handle below.
+        // When superres is on, the encoded size is 2x (neural or Lanczos).
         let (mut sw, mut sh) = (vw, vh);
-        let mut sr_active = false;
-        if self.options.superres == SuperRes::Times2 && registry.is_ready("real_esrgan_x2") {
-            sr_active = true;
+        // P3 neural SR: one persistent session for the whole run (opened
+        // here, shared by every frame's tiles, dropped after).
+        let mut neural_sr = if self.options.superres == SuperRes::Times2 {
+            match crate::span::pick_backend(&registry) {
+                Some(backend) => match crate::span::NeuralSr::open(backend) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        notices.push(format!("neural SR session failed ({e}); Lanczos fallback"));
+                        None
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let sr_active = self.options.superres == SuperRes::Times2;
+        if sr_active {
             sw = vw * 2;
             sh = vh * 2;
         }
@@ -1089,50 +1040,59 @@ impl MasterJob {
             };
             send_progress(progress, "2/5 bokeh", done, total, t_video);
 
-            // P3: super-resolution.
+            // P3: super-resolution (neural tiled when a model is up, else
+            // Lanczos 2x + detail enhancement).
             let (sr_rgb, cw, ch) = if self.options.superres == SuperRes::Times2 {
-                if sr_active {
-                    let f: Vec<f32> =
-                        bokehed.iter().map(|b| f32::from(*b) / 255.0).collect();
-                    let rgb3: Vec<f32> = f
-                        .as_chunks::<4>().0.iter()
-                        .flat_map(|px| [px[0], px[1], px[2]])
-                        .collect();
-                    let (up, uw, uh) = superres_tiled(&rgb3, vw, vh, 2)?;
-                    let rgba_up: Vec<u8> = up
-                        .as_chunks::<3>().0.iter()
-                        .flat_map(|px| {
-                            [
-                                (px[0].clamp(0.0, 1.0) * 255.0) as u8,
-                                (px[1].clamp(0.0, 1.0) * 255.0) as u8,
-                                (px[2].clamp(0.0, 1.0) * 255.0) as u8,
-                                255,
-                            ]
-                        })
-                        .collect();
-                    (rgba_up, uw, uh)
-                } else {
-                    // Lanczos 2x + detail fallback.
-                    let f: Vec<f32> =
-                        bokehed.iter().map(|b| f32::from(*b) / 255.0).collect();
-                    let rgb3: Vec<f32> = f
-                        .as_chunks::<4>().0.iter()
-                        .flat_map(|px| [px[0], px[1], px[2]])
-                        .collect();
-                    let mut up = upscale_lanczos3(&rgb3, vw, vh, vw * 2, vh * 2);
-                    detail_enhance(&mut up, vw * 2, vh * 2, 0.35);
-                    let rgba_up: Vec<u8> = up
-                        .as_chunks::<3>().0.iter()
-                        .flat_map(|px| {
-                            [
-                                (px[0].clamp(0.0, 1.0) * 255.0) as u8,
-                                (px[1].clamp(0.0, 1.0) * 255.0) as u8,
-                                (px[2].clamp(0.0, 1.0) * 255.0) as u8,
-                                255,
-                            ]
-                        })
-                        .collect();
-                    (rgba_up, vw * 2, vh * 2)
+                let f: Vec<f32> =
+                    bokehed.iter().map(|b| f32::from(*b) / 255.0).collect();
+                let rgb3: Vec<f32> = f
+                    .as_chunks::<4>().0.iter()
+                    .flat_map(|px| [px[0], px[1], px[2]])
+                    .collect();
+                // Neural path (one persistent session for all frames/tiles).
+                let neural: Option<(Vec<u8>, u32, u32)> = match neural_sr.as_mut() {
+                    Some(sr) => match sr.upscale2(&rgb3, vw, vh) {
+                        Ok((up, uw, uh)) => {
+                            let rgba_up: Vec<u8> = up
+                                .as_chunks::<3>().0.iter()
+                                .flat_map(|px| {
+                                    [
+                                        (px[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                        (px[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                        (px[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                        255,
+                                    ]
+                                })
+                                .collect();
+                            Some((rgba_up, uw, uh))
+                        }
+                        Err(e) => {
+                            notices.push(format!("neural SR failed ({e}); Lanczos fallback"));
+                            neural_sr = None;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                match neural {
+                    Some(out) => out,
+                    None => {
+                        // Lanczos 2x + detail fallback.
+                        let mut up = upscale_lanczos3(&rgb3, vw, vh, vw * 2, vh * 2);
+                        detail_enhance(&mut up, vw * 2, vh * 2, 0.35);
+                        let rgba_up: Vec<u8> = up
+                            .as_chunks::<3>().0.iter()
+                            .flat_map(|px| {
+                                [
+                                    (px[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                    (px[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                    (px[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                    255,
+                                ]
+                            })
+                            .collect();
+                        (rgba_up, vw * 2, vh * 2)
+                    }
                 }
             } else {
                 (bokehed, vw, vh)
@@ -1420,7 +1380,7 @@ mod tests {
     /// The file is installed into the registry's model dir first (exactly
     /// where [`crate::registry::ModelRegistry::download`] would put it).
     #[test]
-    fn superres_tiled_runs_when_model_present() {
+    fn esrgan_real_upscales_when_model_present() {
         let src = match std::env::var("LENSPEAK_ESRGAN") {
             Ok(s) => s,
             Err(_) => return,
@@ -1430,27 +1390,31 @@ mod tests {
         if !dest.exists() {
             std::fs::copy(&src, &dest).expect("install esrgan model");
         }
-        // 64x64 gradient tile.
+        // High-frequency pattern (hard edge + stripes) so a real net
+        // differs measurably from Lanczos.
         let (w, h) = (64u32, 64u32);
         let mut rgb = vec![0.0f32; (w * h * 3) as usize];
         for y in 0..h {
             for x in 0..w {
                 let i = ((y * w + x) * 3) as usize;
-                rgb[i] = x as f32 / w as f32;
-                rgb[i + 1] = y as f32 / h as f32;
+                let edge = if x < 32 { 0.15 } else { 0.85 };
+                let stripe = 0.1 * ((x as f32 * 1.7 + y as f32 * 0.6).sin() * 0.5 + 0.5);
+                rgb[i] = (edge + stripe).clamp(0.0, 1.0);
+                rgb[i + 1] = (1.0 - edge + stripe * 0.5).clamp(0.0, 1.0);
                 rgb[i + 2] = 0.5;
             }
         }
         let t0 = std::time::Instant::now();
-        let (up, uw, uh) = superres_tiled(&rgb, w, h, 2)
+        let mut sr = crate::span::NeuralSr::open(crate::span::SrBackend::Esrgan)
+            .expect("esrgan must open the verified model");
+        let (up, uw, uh) = sr
+            .upscale2(&rgb, w, h)
             .expect("esrgan must run on the verified model");
         eprintln!("esrgan 64x64 tile took {:?}", t0.elapsed());
         assert_eq!((uw, uh), (128, 128));
-        assert!(up.iter().all(|v| v.is_finite()));
-        let (mn, mx) = up.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), v| {
-            (a.min(*v), b.max(*v))
-        });
-        assert!(mn >= -0.05 && mx <= 1.05, "range [{mn}, {mx}] implausible");
+        assert!(up.iter().all(|v| v.is_finite() && (-0.05..=1.05).contains(v)));
+        let (up2, _, _) = sr.upscale2(&rgb, w, h).expect("rerun");
+        assert_eq!(up, up2, "same input must give bit-identical output");
     }
 
     #[test]

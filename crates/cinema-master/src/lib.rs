@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod providers;
 pub mod registry;
 pub mod rvm;
+pub mod span;
 pub mod tiling;
 pub mod wgsl;
 pub mod zdce;
@@ -40,6 +41,7 @@ pub use pipeline::{
     ffmpeg_integrated_lufs, parse_cube_table, pick_encoder, probe_streams, probe_video,
     read_wav_stereo_48k, write_wav_stereo_48k,
 };
+pub use span::{NeuralSr, SrBackend, pick_backend, pick_backend_from};
 pub use tiling::{
     TILE_OVERLAP, Tile, accumulate_tile, detail_enhance, normalize_acc, plan_tiles,
     tile_size_for, upscale_lanczos3,
