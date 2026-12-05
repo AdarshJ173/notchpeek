@@ -16,9 +16,11 @@ pub mod preview;
 pub mod recorder;
 
 pub use controls::{
-    CID_AUTO_WHITE_BALANCE, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO, CID_GAIN, CID_SHARPNESS,
-    CID_WHITE_BALANCE_TEMPERATURE, ControlCaps, EXPOSURE_AUTO, EXPOSURE_MANUAL, UvcSettings,
-    apply_spec_defaults, apply_uvc_settings, query_control_caps,
+    CID_AUTO_WHITE_BALANCE, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO,
+    CID_EXPOSURE_DYNAMIC_FRAMERATE, CID_GAIN, CID_SHARPNESS,
+    CID_WHITE_BALANCE_TEMPERATURE, ControlCaps, EXPOSURE_AUTO, EXPOSURE_MANUAL,
+    ExposureClamp, UvcSettings, apply_spec_defaults, apply_uvc_settings,
+    clamp_manual_exposure, disable_dynamic_framerate, query_control_caps,
 };
 pub use capture::{CameraHandle, CaptureConfig, FRAME_CHANNEL_DEPTH, VideoFrame, start_capture};
 pub use decode::{PixelLayout, decode_mjpg, nv12_to_rgb24, yuyv_to_rgb24};
