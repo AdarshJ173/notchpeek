@@ -187,17 +187,31 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
         height: 720,
         fps: 30,
     };
-    let camera = match start_capture(
-        CaptureConfig {
-            device_index: 0,
-            format_override: Some(override_fmt),
-        },
-        Arc::clone(&clock),
-    ) {
-        Ok(h) => h,
-        Err(e1) => start_capture(CaptureConfig::auto(0), Arc::clone(&clock))
-            .map_err(|e2| format!("camera unavailable ({e1} / {e2})"))?,
-    };
+    // The webcam is a shared bench resource (parallel agents run camera
+    // tests); retry briefly on EBUSY instead of failing instantly.
+    let mut camera_err = String::new();
+    let mut camera = None;
+    let cam_deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while camera.is_none() && Instant::now() < cam_deadline {
+        camera = match start_capture(
+            CaptureConfig {
+                device_index: 0,
+                format_override: Some(override_fmt),
+            },
+            Arc::clone(&clock),
+        ) {
+            Ok(h) => Some(h),
+            Err(e1) => match start_capture(CaptureConfig::auto(0), Arc::clone(&clock)) {
+                Ok(h) => Some(h),
+                Err(e2) => {
+                    camera_err = format!("camera unavailable ({e1} / {e2})");
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    None
+                }
+            },
+        };
+    }
+    let camera = camera.ok_or(camera_err)?;
     let fmt = camera.format();
     // Wait for real frames (proves the device streams, not just opens).
     let t_cam = Instant::now();
@@ -260,6 +274,8 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
     let target = std::time::Duration::from_secs(opts.secs);
     let mut levels_seen = 0u64;
     let mut scroll_seen = 0u64;
+    let mut pushed_video = 0u64;
+    let mut cam_frames = 0u64;
     let mut last_energy = 0.0f32;
     let mut last_dbfs = f32::NEG_INFINITY;
     let mut last_line = 0usize;
@@ -267,7 +283,12 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
     while t0.elapsed() < target {
         // Newest camera frame only (bounded latency, like the UI pump).
         if let Some(frame) = camera.frames().try_iter().last() {
+            cam_frames += 1;
+            for _ in camera.frames().try_iter() {
+                cam_frames += 1;
+            }
             lane.push_video(frame);
+            pushed_video += 1;
         }
         for ev in lane.events().try_iter() {
             match ev {
@@ -287,20 +308,26 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
         }
         if last_report.elapsed() >= std::time::Duration::from_secs(1) {
             last_report = Instant::now();
+            let el = t0.elapsed().as_secs_f32().max(0.1);
             println!(
-                "e2e: rec t={:.0}s energy={:.3} dbfs={:.1} line={} (levels={levels_seen} scroll={scroll_seen})",
+                "e2e: rec t={:.0}s energy={:.3} dbfs={:.1} line={} (cam {:.0}fps, pushed {pushed_video}, levels={levels_seen} scroll={scroll_seen})",
                 t0.elapsed().as_secs_f32(),
                 last_energy,
                 last_dbfs,
                 last_line.max(1),
+                cam_frames as f32 / el,
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let wall_secs = t0.elapsed().as_secs_f32();
+    let el = wall_secs.max(0.1);
     stage(
         5,
-        &format!("recorded {wall_secs:.1}s (levels={levels_seen} scroll={scroll_seen})"),
+        &format!(
+            "recorded {wall_secs:.1}s (cam {:.0}fps, pushed {pushed_video}, levels={levels_seen} scroll={scroll_seen})",
+            cam_frames as f32 / el,
+        ),
     );
     if levels_seen == 0 {
         return Err("no level telemetry from the lane (mic dead?)".to_string());
@@ -341,8 +368,10 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
     stage(
         6,
         &format!(
-            "take finalized: {} frames via {}, wav {} B ({} preview drops)",
+            "take finalized: {} frames ({} dropped, {} audio chunks dropped) via {}, wav {} B ({} preview drops)",
             stats.frames_written,
+            stats.frames_dropped,
+            stats.audio_chunks_dropped,
             stats.encoder_name,
             std::fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0),
             drops,
