@@ -104,8 +104,9 @@ fn accordion_camera(app: &mut StudioApp, ui: &mut egui::Ui) {
                 ui.small("No cameras visible.");
             } else {
                 let mut idx = app.camera_index.min(app.camera_names.len().saturating_sub(1));
-                egui::ComboBox::from_label("Device")
-                    .width(190.0)
+                ui.small("Device");
+                egui::ComboBox::from_id_salt("uvc_device")
+                    .width(ui.available_width())
                     .selected_text(app.camera_names.get(idx).map(String::as_str).unwrap_or("?"))
                     .show_ui(ui, |ui| {
                         for (i, name) in app.camera_names.iter().enumerate() {
