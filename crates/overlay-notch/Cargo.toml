@@ -9,3 +9,13 @@ wgpu.workspace = true
 glyphon.workspace = true
 winit.workspace = true
 parking_lot.workspace = true
+crossbeam-channel.workspace = true
+raw-window-handle = "0.6.2"
+tokio.workspace = true
+naga.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-client-toolkit.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true

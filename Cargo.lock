@@ -3053,9 +3053,15 @@ name = "overlay-notch"
 version = "0.1.0"
 dependencies = [
  "core-state",
+ "crossbeam-channel",
  "glyphon",
+ "naga",
  "parking_lot 0.13.0",
+ "raw-window-handle",
+ "smithay-client-toolkit 0.21.1",
+ "tokio",
  "wgpu",
+ "windows-sys 0.101.0",
  "winit",
 ]
 

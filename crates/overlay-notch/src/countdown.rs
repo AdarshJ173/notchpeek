@@ -86,6 +86,18 @@ impl Countdown {
         matches!(self, Self::Finished)
     }
 
+    /// Scale for the currently displayed number: starts at 1.15 and decays to
+    /// 1.0 across the 800 ms step (pop-in that settles, matching the spring).
+    pub fn scale(&self, now_ms: u64) -> f32 {
+        1.15 - 0.15 * self.step_progress(now_ms)
+    }
+
+    /// Alpha for the currently displayed number: 1.0 fading to ~0.35 by the
+    /// end of the step so the next tick reads as a fresh pop.
+    pub fn alpha(&self, now_ms: u64) -> f32 {
+        1.0 - 0.65 * self.step_progress(now_ms)
+    }
+
     pub fn reset(&mut self) {
         *self = Self::Idle;
     }
@@ -129,5 +141,17 @@ mod tests {
         cd.reset();
         assert_eq!(cd, Countdown::Idle);
         assert_eq!(cd.advance(5000), None);
+    }
+
+    #[test]
+    fn scale_and_alpha_decay_across_step() {
+        let mut cd = Countdown::idle();
+        cd.start(0);
+        assert!((cd.scale(0) - 1.15).abs() < 1e-6);
+        assert!((cd.alpha(0) - 1.0).abs() < 1e-6);
+        assert!((cd.scale(400) - 1.075).abs() < 1e-6);
+        assert!((cd.alpha(400) - 0.675).abs() < 1e-6);
+        assert!((cd.scale(800) - 1.0).abs() < 1e-6);
+        assert!((cd.alpha(800) - 0.35).abs() < 1e-6);
     }
 }
