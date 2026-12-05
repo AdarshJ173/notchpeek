@@ -1,10 +1,10 @@
-//! Streaming voice alignment foundation: text normalization, phonetic keys,
-//! similarity scoring, audio capture enumeration, SPSC fan-out, resampling,
-//! WAV writing, and the ONNX Runtime handle.
+//! Streaming voice alignment: cpal capture, 60 Hz voice envelope, 16 kHz
+//! resample fan-out, Silero VAD + energy fallback, streaming ASR runner,
+//! phonetic Smith-Waterman aligner, and the notch scroll driver.
 //!
-//! Owned by M2 (Silero VAD, Moonshine/zipformer ASR, Smith-Waterman cursor).
-//! M1 provides the real building blocks below, all unit-tested, with a tiny
-//! compiled use of each dependency (cpal, ringbuf, rubato, ort, hound).
+//! Module map: [`audio`] (capture, envelope, front-end, WAV, ort env),
+//! [`phonetics`] (normalization, Soundex, Double Metaphone, similarity),
+//! [`align`] (script cursor), [`vad`], [`asr`], [`scroll`].
 
 pub mod align;
 pub mod asr;
