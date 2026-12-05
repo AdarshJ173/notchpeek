@@ -507,6 +507,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn live_asus_controls_match_host_audit() {
+        let _hw = crate::HW_LOCK.lock();
         let caps = match query_control_caps(0) {
             Ok(c) => c,
             Err(e) => {
@@ -570,6 +571,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn live_dynamic_framerate_and_exposure_clamp() {
+        let _hw = crate::HW_LOCK.lock();
         use v4l::control::{Control, Value};
 
         let dev = match v4l::Device::new(0) {

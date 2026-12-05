@@ -15,6 +15,13 @@ pub mod lut;
 pub mod preview;
 pub mod recorder;
 
+/// Serializes hardware-mutating tests: UVC controls are device-global, so a
+/// control test flipping exposure mid-stream would corrupt a concurrent
+/// capture test (observed as all-black transition frames). Read-only
+/// enumeration stays lock-free.
+#[cfg(test)]
+pub(crate) static HW_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub use controls::{
     CID_AUTO_WHITE_BALANCE, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO,
     CID_EXPOSURE_DYNAMIC_FRAMERATE, CID_GAIN, CID_SHARPNESS,
