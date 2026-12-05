@@ -174,13 +174,7 @@ pub fn f32_to_f16_bits(v: f32) -> u16 {
         let drop_mask = (1u32 << (14 - e as u32)) - 1;
         let dropped = mant & drop_mask;
         let half = (14 - e as u32).saturating_sub(1);
-        let round = if dropped > (1u32 << half) {
-            1
-        } else if dropped == (1u32 << half) && (shifted & 1) == 1 {
-            1
-        } else {
-            0
-        };
+        let round = u32::from(dropped > (1u32 << half) || (dropped == (1u32 << half) && shifted & 1 == 1));
         return sign | ((shifted + round) as u16 & 0x3ff);
     }
     // Normal range with round-to-nearest-even.

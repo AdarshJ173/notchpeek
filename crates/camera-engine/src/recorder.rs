@@ -795,7 +795,7 @@ mod tests {
         // 15 video frames of gradient + matching sine audio.
         for i in 0..15u32 {
             let mut frame = vec![0u8; 160 * 120 * 3];
-            for (p, px) in frame.chunks_exact_mut(3).enumerate() {
+            for (p, px) in frame.chunks_mut(3).enumerate() {
                 let x = (p % 160) as u8;
                 px[0] = x.wrapping_add(i as u8 * 7);
                 px[1] = 100;
@@ -817,7 +817,7 @@ mod tests {
         eprintln!("{stats:?}");
         assert!(stats.bytes > 10_000, "file suspiciously small: {}", stats.bytes);
         assert_eq!(stats.frames_written, 15);
-        assert_eq!(stats.audio_samples_written, 15 * 2 * (48_000 / 15) as u64 / 1);
+        assert_eq!(stats.audio_samples_written, 15 * 6400);
         let (vms, ams) = (stats.video_ms, stats.audio_ms);
         assert!((vms as i64 - ams as i64).abs() < 300, "A/V drift: {vms} vs {ams}");
 

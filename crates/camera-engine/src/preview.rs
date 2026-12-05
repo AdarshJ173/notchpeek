@@ -117,7 +117,7 @@ impl PreviewRenderer {
         if width == 0 || height == 0 {
             return Err(format!("bad preview size {width}x{height}"));
         }
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(format!("preview size must be even, got {width}x{height}"));
         }
         if lut.size < 2 {
@@ -381,7 +381,7 @@ impl PreviewRenderer {
             return Err(format!("rgb short: {} < {expect}", rgb.len()));
         }
         let mut rgba = Vec::with_capacity(self.width as usize * self.height as usize * 4);
-        for px in rgb[..expect].chunks_exact(3) {
+        for px in rgb[..expect].chunks(3) {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
         write_padded(
@@ -726,7 +726,7 @@ mod tests {
 
     fn mean_luma(rgba: &[u8]) -> f32 {
         let n = rgba.len() / 4;
-        rgba.chunks_exact(4)
+        rgba.chunks(4)
             .map(|p| 0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
             .sum::<f32>()
             / n as f32
@@ -745,15 +745,19 @@ mod tests {
             .upload_rgb(&queue, &rgb_gradient(w, h))
             .expect("upload failed");
 
-        let mut dark = GradeParams::default();
-        dark.exposure = 0.5;
-        dark.lut_strength = 0.0; // isolate exposure from LUT/grade
+        let dark = GradeParams {
+            exposure: 0.5,
+            lut_strength: 0.0, // isolate exposure from LUT/grade
+            ..GradeParams::default()
+        };
         renderer.render(&device, &queue, &dark).expect("render dark");
         let dark_px = pollster::block_on(renderer.read_output(&device, &queue)).expect("readback");
 
-        let mut bright = GradeParams::default();
-        bright.exposure = 2.0;
-        bright.lut_strength = 0.0;
+        let bright = GradeParams {
+            exposure: 2.0,
+            lut_strength: 0.0,
+            ..GradeParams::default()
+        };
         renderer.render(&device, &queue, &bright).expect("render bright");
         let bright_px =
             pollster::block_on(renderer.read_output(&device, &queue)).expect("readback");

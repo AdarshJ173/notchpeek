@@ -246,7 +246,7 @@ fn run_v4l_loop(
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
             Err(e) => return Err(format!("dequeue: {e}")),
         };
-        let rgb = decode_buffer(&buf, layout, format.width, format.height)?;
+        let rgb = decode_buffer(buf, layout, format.width, format.height)?;
         seq += 1;
         send_drop_oldest(
             tx,

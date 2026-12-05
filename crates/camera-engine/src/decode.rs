@@ -69,11 +69,13 @@ pub fn yuyv_to_rgb24(yuyv: &[u8], width: u32, height: u32) -> Result<Vec<u8>, St
             yuyv.len()
         ));
     }
-    if width % 2 != 0 {
+    if !width.is_multiple_of(2) {
         return Err("yuyv width must be even".to_string());
     }
     let mut rgb = vec![0u8; width as usize * height as usize * 3];
-    for (macro_px, out) in yuyv.chunks_exact(4).zip(rgb.chunks_exact_mut(6)) {
+    let (macros, _) = yuyv.as_chunks::<4>();
+    let (outs, _) = rgb.as_chunks_mut::<6>();
+    for (macro_px, out) in macros.iter().zip(outs.iter_mut()) {
         let (y0, u, y1, v) = (macro_px[0], macro_px[1], macro_px[2], macro_px[3]);
         let (r0, g0, b0) = yuv_to_rgb(y0, u, v);
         let (r1, g1, b1) = yuv_to_rgb(y1, u, v);
@@ -94,7 +96,7 @@ pub fn nv12_to_rgb24(nv12: &[u8], width: u32, height: u32) -> Result<Vec<u8>, St
             nv12.len()
         ));
     }
-    if width % 2 != 0 || height % 2 != 0 {
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err("nv12 dimensions must be even".to_string());
     }
     let (w, h) = (width as usize, height as usize);
@@ -138,7 +140,7 @@ mod tests {
         let yuyv = vec![128u8, 128, 128, 128];
         let rgb = yuyv_to_rgb24(&yuyv, 2, 1).unwrap();
         assert_eq!(rgb.len(), 6);
-        for px in rgb.chunks_exact(3) {
+        for px in rgb.chunks(3) {
             for c in px {
                 assert!((i16::from(*c) - 128).abs() <= 2, "px={px:?}");
             }
@@ -167,7 +169,7 @@ mod tests {
         let grey = vec![128u8; 4 + 2];
         let rgb = nv12_to_rgb24(&grey, 2, 2).unwrap();
         assert_eq!(rgb.len(), 12);
-        for px in rgb.chunks_exact(3) {
+        for px in rgb.chunks(3) {
             assert!(px.iter().all(|c| (i16::from(*c) - 128).abs() <= 2));
         }
         // Red: Y=76, U=85, V=255.
@@ -185,8 +187,8 @@ mod tests {
 
     #[test]
     fn yuyv_and_nv12_agree_on_grey() {
-        let yuyv = yuyv_to_rgb24(&vec![200u8, 128, 200, 128], 2, 1).unwrap();
-        let nv12 = nv12_to_rgb24(&vec![200u8, 200, 200, 200, 128, 128], 2, 2).unwrap();
+        let yuyv = yuyv_to_rgb24(&[200u8, 128, 200, 128], 2, 1).unwrap();
+        let nv12 = nv12_to_rgb24(&[200u8, 200, 200, 200, 128, 128], 2, 2).unwrap();
         for c in 0..3 {
             assert!((i16::from(yuyv[c]) - i16::from(nv12[c])).abs() <= 2);
         }
