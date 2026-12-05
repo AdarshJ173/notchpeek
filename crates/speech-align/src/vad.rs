@@ -16,6 +16,14 @@ use crate::audio::{dbfs_of_rms, rms_of};
 
 /// VAD frame size: 32 ms at 16 kHz (Silero's native quantum).
 pub const VAD_FRAME_SAMPLES: usize = 512;
+/// Context prepended to every frame: Silero v5's STFT front-end needs the
+/// trailing 64 samples of the previous frame ahead of each 512-sample
+/// frame (snakers4/silero-vad `examples/onnx_sequence/run.py` builds
+/// `frame_blocks` of 64 context + 512 new = 576 samples and reshapes to
+/// `(1, 576)`; feeding bare 512-sample frames runs but scores ~0 always).
+pub const VAD_CONTEXT_SAMPLES: usize = 64;
+/// Model input width at 16 kHz: 64 context + 512 new samples.
+pub const VAD_MODEL_INPUT_SAMPLES: usize = VAD_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES;
 /// Sample rate the VAD consumes (the front-end's 16 kHz lane).
 pub const VAD_SAMPLE_RATE: u32 = 16_000;
 /// Silero v5 recurrent state: [2, batch=1, 128].
@@ -142,6 +150,9 @@ pub struct SileroVad {
     state_input: Option<String>,
     sr_input: Option<String>,
     state: Vec<f32>,
+    /// Trailing 64 samples of the previous frame, prepended to the next
+    /// frame so the model always sees its 576-sample STFT window.
+    context: [f32; VAD_CONTEXT_SAMPLES],
     prob_output: String,
     state_output: Option<String>,
     hyst: Hysteresis,
@@ -209,6 +220,7 @@ impl SileroVad {
             state_input,
             sr_input,
             state: vec![0.0f32; SILERO_STATE_DIMS.iter().product()],
+            context: [0.0f32; VAD_CONTEXT_SAMPLES],
             prob_output: output_names[0].clone(),
             state_output,
             hyst: Hysteresis::new(cfg),
@@ -216,6 +228,9 @@ impl SileroVad {
     }
 
     /// Run one 512-sample frame through the model and gate the result.
+    /// Each call feeds the model 64 context samples + the 512 new samples
+    /// (576 total), exactly like the reference streaming loop, then rolls
+    /// the context forward.
     pub fn process_frame(
         &mut self,
         frame: &[f32; VAD_FRAME_SAMPLES],
@@ -223,8 +238,15 @@ impl SileroVad {
         use ort::session::SessionInputValue;
         use ort::value::Tensor;
 
-        let audio = Tensor::<f32>::from_array(([1usize, VAD_FRAME_SAMPLES], frame.to_vec()))
-            .map_err(|e| format!("vad input tensor: {e}"))?;
+        let mut model_input = [0.0f32; VAD_MODEL_INPUT_SAMPLES];
+        model_input[..VAD_CONTEXT_SAMPLES].copy_from_slice(&self.context);
+        model_input[VAD_CONTEXT_SAMPLES..].copy_from_slice(frame);
+        self.context
+            .copy_from_slice(&frame[VAD_FRAME_SAMPLES - VAD_CONTEXT_SAMPLES..]);
+        let audio = Tensor::<f32>::from_array(
+            ([1usize, VAD_MODEL_INPUT_SAMPLES], model_input.to_vec()),
+        )
+        .map_err(|e| format!("vad input tensor: {e}"))?;
         let mut inputs: Vec<(String, SessionInputValue)> =
             vec![(self.audio_input.clone(), audio.into())];
         if let Some(name) = &self.state_input {
