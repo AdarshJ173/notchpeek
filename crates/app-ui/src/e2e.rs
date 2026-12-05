@@ -132,11 +132,13 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
     // --- 2/7: Load into notch + 3-2-1 countdown (same calls as the UI) ---
     let config = AppConfig::default();
     let line_height = config.notch.font_size * config.notch.line_spacing;
-    let align = speech_align::align::Script::from_text(E2E_BODY, line_height);
+    let notch_body =
+        crate::format::wrap_for_notch(E2E_BODY, config.notch.width, config.notch.font_size);
+    let align = speech_align::align::Script::from_text(&notch_body, line_height);
     if align.is_empty() {
         return Err("align tokenizer found no words".to_string());
     }
-    let lines: Vec<String> = E2E_BODY.lines().map(str::to_string).collect();
+    let lines: Vec<String> = notch_body.lines().map(str::to_string).collect();
     let notch: Option<NotchHandle> = if opts.no_notch {
         stage(2, "notch SKIPPED (--e2e-no-notch)");
         None
@@ -261,7 +263,7 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
         encoder: Some(encoder),
         raw_path: raw_path.clone(),
         wav_path: wav_path.clone(),
-        script_body: E2E_BODY.to_string(),
+        script_body: notch_body.clone(),
         line_height_px: line_height,
         engine: config.notch.scroll_engine,
         wpm: config.notch.manual_wpm,

@@ -232,12 +232,20 @@ pub fn run_fallback_window(
     let event_loop = {
         use winit::event_loop::EventLoop;
         let mut builder = EventLoop::builder();
-        // Fully qualified: both the X11 and Wayland ext traits offer
-        // `with_any_thread`; Wayland is the primary target here.
-        winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
-            &mut builder,
-            true,
-        );
+        // A plain Wayland toplevel can neither position itself nor stay on
+        // top (GNOME/Mutter centres it). When an X server is reachable
+        // (XWayland), run the notch as an X11 override-redirect window:
+        // exact top-centre placement, above everything, no WM decoration.
+        if use_x11_fallback() {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+            EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+        } else {
+            winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(
+                &mut builder,
+                true,
+            );
+        }
         match builder.build() {
             Ok(el) => el,
             Err(e) => return FallbackExit::EventLoopUnavailable(e.to_string()),
@@ -289,6 +297,7 @@ struct GpuState {
     text: TextLayer,
     width: u32,
     height: u32,
+    last_pos: Option<PhysicalPosition<i32>>,
 }
 
 struct FallbackApp {
@@ -358,7 +367,13 @@ impl FallbackApp {
             .with_inner_size(PhysicalSize::new(geo.width, geo.height))
             .with_position(PhysicalPosition::new(x.max(0), y.max(0)));
         #[cfg(target_os = "linux")]
-        let attrs = {
+        let attrs = if use_x11_fallback() {
+            use winit::platform::x11::{WindowAttributesExtX11, WindowType};
+            attrs
+                .with_name(NOTCH_APP_ID, NOTCH_APP_ID)
+                .with_override_redirect(true)
+                .with_x11_window_type(vec![WindowType::Notification])
+        } else {
             use winit::platform::wayland::WindowAttributesExtWayland;
             attrs.with_name(NOTCH_APP_ID, NOTCH_APP_ID)
         };
@@ -390,7 +405,7 @@ impl FallbackApp {
         let pill = PillRenderer::new(&device, format);
         let text = TextLayer::new(&device, &queue, format);
         self.window = Some(window);
-        self.gfx = Some(GpuState { instance, surface, device, queue, format, pill, text, width: w, height: h });
+        self.gfx = Some(GpuState { instance, surface, device, queue, format, pill, text, width: w, height: h, last_pos: None });
         self.last_frame = Instant::now();
     }
 
@@ -406,6 +421,19 @@ impl FallbackApp {
             gfx.height = geo.height;
             gfx.surface
                 .configure(&gfx.device, &surface_config(gfx.format, gfx.width, gfx.height));
+        }
+        // Keep the pill pinned top-centre (+ calibration offsets). X11
+        // honours this; plain Wayland toplevels ignore it harmlessly.
+        let monitor_w = window
+            .current_monitor()
+            .map(|m| m.size().width)
+            .filter(|w| *w > 0)
+            .unwrap_or(1920);
+        let (x, y) = geo.top_left(monitor_w);
+        let pos = PhysicalPosition::new(x.max(0), y.max(0));
+        if gfx.last_pos != Some(pos) {
+            window.set_outer_position(pos);
+            gfx.last_pos = Some(pos);
         }
         window.set_visible(self.engine.visible());
         if !self.engine.visible() {
@@ -668,6 +696,16 @@ impl ApplicationHandler for FallbackApp {
             w.set_visible(true);
         }
     }
+}
+
+/// True when the winit fallback should use X11 (XWayland or native X11):
+/// an X display is reachable. `LENSPEAK_NOTCH_WAYLAND=1` forces Wayland.
+#[cfg(target_os = "linux")]
+pub fn use_x11_fallback() -> bool {
+    if std::env::var_os("LENSPEAK_NOTCH_WAYLAND").is_some() {
+        return false;
+    }
+    std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
 }
 
 #[cfg(test)]

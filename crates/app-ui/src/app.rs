@@ -373,12 +373,13 @@ impl StudioApp {
             return;
         }
         // Tokenize first (validates the alignment path), then ship lines.
-        let script = speech_align::align::Script::from_text(&self.editor_body, self.line_height());
+        let body = self.notch_body();
+        let script = speech_align::align::Script::from_text(&body, self.line_height());
         if script.is_empty() {
             self.status_msg = "No words to load.".to_string();
             return;
         }
-        let lines: Vec<String> = self.editor_body.lines().map(str::to_string).collect();
+        let lines: Vec<String> = body.lines().map(str::to_string).collect();
         self.ensure_notch();
         if let Some(n) = &self.notch {
             n.load_script(lines);
@@ -387,6 +388,16 @@ impl StudioApp {
         self.loaded_id = self.selected_id.clone();
         self.loaded_title = self.editor_title.clone();
         self.status_msg = format!("Loaded {} words into notch.", script.len());
+    }
+
+    /// The script re-wrapped into rows that fit the pill (shared by the notch
+    /// renderer and the aligner so line indices agree).
+    pub fn notch_body(&self) -> String {
+        crate::format::wrap_for_notch(
+            &self.editor_body,
+            self.config.notch.width,
+            self.config.notch.font_size,
+        )
     }
 
     pub fn line_height(&self) -> f32 {
@@ -762,7 +773,7 @@ impl StudioApp {
         self.ensure_notch();
         // Load the script into the notch if one is loaded/edited.
         if !self.editor_body.trim().is_empty() {
-            let lines: Vec<String> = self.editor_body.lines().map(str::to_string).collect();
+            let lines: Vec<String> = self.notch_body().lines().map(str::to_string).collect();
             if let Some(n) = &self.notch {
                 n.load_script(lines);
                 n.show();
@@ -809,7 +820,7 @@ impl StudioApp {
             encoder,
             raw_path: raw_path.clone(),
             wav_path: wav_path.clone(),
-            script_body: self.editor_body.clone(),
+            script_body: self.notch_body(),
             line_height_px: self.line_height(),
             engine: self.config.notch.scroll_engine,
             wpm: self.config.notch.manual_wpm,

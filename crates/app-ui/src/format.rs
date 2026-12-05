@@ -110,3 +110,45 @@ mod tests {
         assert_eq!(words(&formatted), words(body));
     }
 }
+
+/// Re-wrap `body` into rows that fit the notch pill (`width_px` wide at
+/// `font_px`), so every row is ONE visual line: the notch never wraps a row
+/// onto its neighbour, and the aligner's `line_index` matches the rows the
+/// notch draws. Words are never dropped or reordered; blank lines are kept.
+pub fn wrap_for_notch(body: &str, width_px: u32, font_px: f32) -> String {
+    // ~0.55 em average advance for the sans UI face, minus 2×16 px padding.
+    let usable = (width_px as f32 - 32.0).max(80.0);
+    let max_chars = ((usable / (font_px.max(8.0) * 0.55)).floor() as usize).max(8);
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let mut row = String::new();
+        for word in line.split_whitespace() {
+            if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > max_chars {
+                out.push(std::mem::take(&mut row));
+            }
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+        out.push(row);
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_for_notch;
+
+    #[test]
+    fn wrap_preserves_words_and_fits_width() {
+        let body = "Welcome to the Lenspeak automation check that flows through the real take lane\n\nShort breath lines spoken by a synthetic voice";
+        let w = wrap_for_notch(body, 380, 22.0);
+        let words_in: Vec<&str> = body.split_whitespace().collect();
+        let words_out: Vec<&str> = w.split_whitespace().collect();
+        assert_eq!(words_in, words_out);
+        let max = ((380.0 - 32.0) / (22.0 * 0.55)) as usize;
+        assert!(w.lines().all(|l| l.chars().count() <= max), "{w}");
+        assert!(w.lines().count() > body.lines().count());
+    }
+}
