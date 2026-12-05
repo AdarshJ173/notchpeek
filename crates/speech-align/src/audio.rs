@@ -154,6 +154,23 @@ pub(crate) fn shared_ort_environment() -> Result<ort::environment::Environment, 
     .clone()
 }
 
+/// Build a single-threaded ORT session from `path`, mapping every failure
+/// to a plain message (shared by the VAD and ASR loaders).
+pub(crate) fn build_ort_session(
+    path: &Path,
+) -> Result<(ort::environment::Environment, ort::session::Session), String> {
+    let env = shared_ort_environment()?;
+    let builder =
+        ort::session::Session::builder(&env).map_err(|e| format!("ort session builder: {e}"))?;
+    let mut builder = builder
+        .with_intra_threads(1)
+        .map_err(|e| format!("ort thread config: {e}"))?;
+    let session = builder
+        .commit_from_file(path)
+        .map_err(|e| format!("ort load {}: {e}", path.display()))?;
+    Ok((env, session))
+}
+
 /// WAV sink spec used by the lossless 48 kHz recorder (M2 wires the writer).
 pub fn wav_spec_48k_mono() -> hound::WavSpec {
     hound::WavSpec {
@@ -715,7 +732,7 @@ fn build_stream(
     {
         device
             .build_input_stream(
-                config.clone(),
+                *config,
                 move |data: &[T], _| {
                     let frames = data.len() / channels.max(1);
                     // Stack-quantum push: no allocation on the audio thread.
@@ -751,7 +768,7 @@ fn build_stream(
         cpal::SampleFormat::I16 => spawn(device, config, channels, prod, captured, dropped, |s: i16| (s as f32 / 32768.0).clamp(-1.0, 1.0)),
         cpal::SampleFormat::U16 => spawn(device, config, channels, prod, captured, dropped, |s: u16| ((s as f32 - 32768.0) / 32768.0).clamp(-1.0, 1.0)),
         cpal::SampleFormat::I32 => spawn(device, config, channels, prod, captured, dropped, |s: i32| (s as f32 / 2_147_483_648.0).clamp(-1.0, 1.0)),
-        cpal::SampleFormat::U32 => spawn(device, config, channels, prod, captured, dropped, |s: u32| ((s as f64 - 2_147_483_648.0) / 2_147_483_648.0 as f64).clamp(-1.0, 1.0) as f32),
+        cpal::SampleFormat::U32 => spawn(device, config, channels, prod, captured, dropped, |s: u32| ((s as f64 - 2_147_483_648.0) / 2_147_483_648.0).clamp(-1.0, 1.0) as f32),
         cpal::SampleFormat::I8 => spawn(device, config, channels, prod, captured, dropped, |s: i8| (s as f32 / 128.0).clamp(-1.0, 1.0)),
         cpal::SampleFormat::U8 => spawn(device, config, channels, prod, captured, dropped, |s: u8| ((s as f32 - 128.0) / 128.0).clamp(-1.0, 1.0)),
         other => Err(format!("unsupported capture sample format {other:?}")),
