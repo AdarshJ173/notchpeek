@@ -260,4 +260,84 @@ mod tests {
         let cmd = d.update(1.0, 99.0, true, &[]).expect("emits");
         assert_eq!(cmd.voice_energy, 1.0);
     }
+
+    /// Full voice-locked path on the real models: transcribe the espeak-ng
+    /// fixture with Moonshine tiny, stream the tokens through the driver in
+    /// mic-sized chunks, and prove the cursor lands at the end of the spoken
+    /// line, survives ad-libs, and holds through silence. Skips cleanly
+    /// without `LENSPEAK_TEST_MODELS_DIR` (triple + fixture).
+    #[test]
+    fn real_asr_tokens_drive_the_cursor_and_hold_on_silence() {
+        let dir: std::path::PathBuf = match std::env::var("LENSPEAK_TEST_MODELS_DIR") {
+            Ok(d) => d.into(),
+            Err(_) => {
+                eprintln!("SKIP: set LENSPEAK_TEST_MODELS_DIR for the aligner e2e test");
+                return;
+            }
+        };
+        let Some(files) = crate::asr::find_moonshine_in(&dir) else {
+            eprintln!("SKIP: no Moonshine triple in {}", dir.display());
+            return;
+        };
+        let wav_path = dir.join("test_sentence_16k.wav");
+        if !wav_path.is_file() {
+            eprintln!("SKIP: no speech fixture at {}", wav_path.display());
+            return;
+        }
+        let mut rec = crate::asr::MoonshineRecognizer::load(
+            &files.encoder,
+            &files.decoder,
+            &files.tokenizer,
+        )
+        .expect("real triple must load");
+        let mut reader = hound::WavReader::open(&wav_path).unwrap();
+        let pcm: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| s.unwrap() as f32 / 32768.0)
+            .collect();
+        let t = rec.transcribe(&pcm).expect("real transcribe must succeed");
+        assert!(!t.text.is_empty(), "fixture must decode to words");
+        eprintln!("e2e transcript: {:?}", t.text);
+        let tokens: Vec<String> =
+            t.text.split_whitespace().map(|s| s.to_string()).collect();
+
+        let body = "the quick brown fox jumped over the lazy dog near the quiet river bank\nsecond line about the studio lights\nthird line about the camera rolling";
+        // First line = 14 words; total = 14 + 6 + 6 = 26.
+        let mut d = ScrollDriver::new(
+            Script::from_text(body, 24.0),
+            ScrollEngine::VoiceLockedAsr,
+            145.0,
+        );
+        assert_eq!(d.word_index(), 0);
+        let mut cursor = 0usize;
+        for chunk in tokens.chunks(3) {
+            if let Some(cmd) = d.update(0.5, 0.9, true, chunk) {
+                cursor = cmd.word_index;
+            }
+            cursor = cursor.max(d.word_index());
+        }
+        eprintln!("e2e cursor after speech: {cursor}");
+        assert!(
+            cursor >= 13,
+            "cursor must reach the end of the spoken line (14 words), got {cursor}"
+        );
+        // Ad-libs hold: nonsense tokens must not move the cursor.
+        let held = d.word_index();
+        let adlibs = ["zebra", "xylophone", "quasar", "blorpt"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        d.update(0.5, 0.4, true, &adlibs);
+        assert_eq!(d.word_index(), held, "ad-libs must hold the cursor");
+        // Silence holds: no tokens, gate closed — position frozen.
+        d.update(0.5, 0.0, false, &[]);
+        for _ in 0..5 {
+            d.update(0.5, 0.0, false, &[]);
+        }
+        assert_eq!(d.word_index(), held, "silence must hold the cursor");
+        // The cursor sits at the start of line 2 (pixel anchor = 24 px).
+        assert_eq!(held, 14, "spoken line is 14 words, cursor={held}");
+        let words = d.aligner_mut().script();
+        assert_eq!(words.words()[held].pixel_y, 24.0);
+    }
 }

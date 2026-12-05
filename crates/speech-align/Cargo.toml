@@ -12,3 +12,4 @@ ort.workspace = true
 hound.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+serde_json = "1.0"

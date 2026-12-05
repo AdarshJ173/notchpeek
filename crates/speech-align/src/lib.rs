@@ -19,8 +19,15 @@ pub use align::{
 };
 pub use asr::{
     ASR_INFER_EVERY_SAMPLES, ASR_MIN_WINDOW_SAMPLES, ASR_SAMPLE_RATE, ASR_WINDOW_SECONDS,
-    AsrRunner, AsrStatus, SlidingWindow, TranscriptEvent, find_vocab_for,
-    greedy_ctc_decode,
+    AsrBackend, AsrRunner, AsrStatus, MoonshineFiles, MoonshineRecognizer, MoonshineTranscript,
+    MoonshineVocab, SlidingWindow, TranscriptEvent, find_moonshine_in, find_vocab_for,
+    greedy_ctc_decode, tail_is_silence,
+};
+pub use asr::{
+    MOONSHINE_BOS_ID, MOONSHINE_DECODER_CANDIDATES, MOONSHINE_ENCODER_CANDIDATES,
+    MOONSHINE_EOS_ID, MOONSHINE_HOP_SAMPLES, MOONSHINE_MAX_NEW_TOKENS, MOONSHINE_MAX_SAMPLES,
+    MOONSHINE_SILENCE_DBFS, MOONSHINE_TOKENIZER_CANDIDATES, MOONSHINE_VOCAB_SIZE,
+    MOONSHINE_WINDOW_SECONDS,
 };
 pub use audio::{
     AudioCapture, CaptureConfig, FrontEnd, LiveLevels, VoiceEnvelope, dbfs_of_rms,

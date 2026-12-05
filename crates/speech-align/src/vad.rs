@@ -258,7 +258,8 @@ impl SileroVad {
             inputs.push((name.clone(), state.into()));
         }
         if let Some(name) = &self.sr_input {
-            let sr = Tensor::<i64>::from_array(([1usize], vec![VAD_SAMPLE_RATE as i64]))
+            // Scalar int64, exactly like the reference (`np.asarray(16000)`).
+            let sr = Tensor::<i64>::from_array(((), vec![VAD_SAMPLE_RATE as i64]))
                 .map_err(|e| format!("vad sr tensor: {e}"))?;
             inputs.push((name.clone(), sr.into()));
         }
@@ -302,8 +303,9 @@ pub struct VadFallbackReason {
 /// VAD engine with model-optional startup.
 #[derive(Debug)]
 pub enum VadEngine {
-    /// Silero ONNX path: real inference + hysteresis.
-    Onnx(SileroVad),
+    /// Silero ONNX path: real inference + hysteresis (boxed: the session
+    /// plus state dwarfs the energy fallback).
+    Onnx(Box<SileroVad>),
     /// Energy fallback: RMS/dBFS gate + hysteresis.
     Energy(EnergyVad, VadFallbackReason),
 }
@@ -350,7 +352,7 @@ impl VadEngine {
 
     fn load_file(path: &Path, cfg: VadConfig) -> Self {
         match SileroVad::load(path, cfg.clone()) {
-            Ok(vad) => Self::Onnx(vad),
+            Ok(vad) => Self::Onnx(Box::new(vad)),
             Err(e) => Self::energy_fallback(
                 cfg,
                 searched_paths(&SILERO_VAD_CANDIDATES),
@@ -519,5 +521,75 @@ mod tests {
             }
         }
         assert!(opened, "sustained tone must open the gate");
+    }
+
+    /// Real Silero v5 ONNX against genuine speech: runs only when
+    /// `LENSPEAK_TEST_MODELS_DIR` holds a Silero candidate file plus the
+    /// `test_sentence_16k.wav` fixture, else skips cleanly. Proves speech
+    /// frames score far above silence/noise and the hysteresis gate opens.
+    #[test]
+    fn silero_vad_separates_real_speech_from_silence_and_noise() {
+        let dir: std::path::PathBuf = match std::env::var("LENSPEAK_TEST_MODELS_DIR") {
+            Ok(d) => d.into(),
+            Err(_) => {
+                eprintln!("SKIP: set LENSPEAK_TEST_MODELS_DIR for the real-model VAD test");
+                return;
+            }
+        };
+        let mut engine = VadEngine::load_from_dir(&dir, VadConfig::default());
+        if !engine.is_onnx() {
+            eprintln!("SKIP: no Silero model file in {}", dir.display());
+            return;
+        }
+        assert_eq!(engine.status(), VadStatus::Ready);
+        // Digital silence: 20 frames, none may speak, all low probability.
+        let mut silence_max = 0.0f32;
+        for _ in 0..20 {
+            let d = engine.process_frame(&silence_frame()).unwrap();
+            silence_max = silence_max.max(d.probability);
+            assert!(!d.speaking, "silence must never open the gate");
+        }
+        // Low white noise (-26 dBFS RMS): must stay shut too.
+        let mut noise = [0.0f32; VAD_FRAME_SAMPLES];
+        let mut x: u32 = 0x12345678;
+        for s in noise.iter_mut() {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *s = ((x >> 8) as f32 / 8388608.0) * 0.05;
+        }
+        let mut noise_max = 0.0f32;
+        for _ in 0..10 {
+            let d = engine.process_frame(&noise).unwrap();
+            noise_max = noise_max.max(d.probability);
+            assert!(!d.speaking, "quiet noise must not open the gate");
+        }
+        // Real espeak-ng speech fixture: the gate must open.
+        let path = dir.join("test_sentence_16k.wav");
+        if !path.is_file() {
+            eprintln!("SKIP: no speech fixture at {}", path.display());
+            return;
+        }
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let pcm: Vec<f32> = reader
+            .samples::<i16>()
+            .map(|s| s.unwrap() as f32 / 32768.0)
+            .collect();
+        let mut speech_max = 0.0f32;
+        let mut ever_speaking = false;
+        for chunk in pcm.as_chunks::<VAD_FRAME_SAMPLES>().0 {
+            let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
+            frame.copy_from_slice(chunk);
+            let d = engine.process_frame(&frame).unwrap();
+            speech_max = speech_max.max(d.probability);
+            ever_speaking |= d.speaking;
+        }
+        eprintln!("vad real-model: silence_max={silence_max:.4} noise_max={noise_max:.4} speech_max={speech_max:.4}");
+        assert!(silence_max < 0.30, "silence_max={silence_max}");
+        assert!(noise_max < 0.30, "noise_max={noise_max}");
+        assert!(speech_max > 0.50, "speech_max={speech_max}");
+        assert!(
+            speech_max > silence_max + 0.40,
+            "no contrast: speech {speech_max:.3} vs silence {silence_max:.3}"
+        );
+        assert!(ever_speaking, "real speech must open the hysteresis gate");
     }
 }

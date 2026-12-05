@@ -1,10 +1,21 @@
-//! Streaming ASR runner: Moonshine tiny / Sherpa zipformer via ort.
+//! Streaming ASR runner: Moonshine tiny encoder + merged KV-cache decoder
+//! via ort (primary), with a single-file CTC fallback (Sherpa zipformer
+//! style) when only a bare logits model is present.
 //!
-//! The runner loads only when a model file exists in the model dir, keeps a
+//! The runner loads only when model files exist in the model dir, keeps a
 //! sliding window of 16 kHz mono audio on its own thread, and emits partial
-//! transcripts over a bounded channel. With no model file it reports
+//! transcripts over a bounded channel. With no model files it reports
 //! [`AsrStatus::Unavailable`] cleanly — recording, VAD gating, and the
 //! RMS fallback scroll path all keep working.
+//!
+//! Moonshine path (see `onnx-community/moonshine-tiny-ONNX`): the encoder
+//! consumes raw 16 kHz waveform (`input_values` [1, samples]) and the merged
+//! decoder runs a greedy autoregressive loop (`input_ids` [1,1] +
+//! `encoder_hidden_states` + 24 past key/value tensors +
+//! `use_cache_branch`, harvesting 24 `present.*` tensors per step) until
+//! EOS or [`MOONSHINE_MAX_NEW_TOKENS`]. Detokenization is decode-only BPE
+//! from the repo's `tokenizer.json` (▁ → space, `<0xNN>` byte fallback,
+//! specials skipped) — no encode path is needed for transcription.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -31,6 +42,38 @@ const AUDIO_CHAN_CAP: usize = 32;
 /// Bounded transcript event channel.
 const EVENT_CHAN_CAP: usize = 16;
 
+/// Moonshine file stems probed in the model dir (registry names first).
+pub const MOONSHINE_ENCODER_CANDIDATES: [&str; 2] =
+    ["moonshine_tiny_encoder.onnx", "moonshine-tiny-encoder.onnx"];
+pub const MOONSHINE_DECODER_CANDIDATES: [&str; 2] = [
+    "moonshine_tiny_decoder_merged.onnx",
+    "moonshine-tiny-decoder-merged.onnx",
+];
+pub const MOONSHINE_TOKENIZER_CANDIDATES: [&str; 2] =
+    ["moonshine_tiny_tokenizer.json", "tokenizer.json"];
+/// Moonshine generation constants (`config.json`: bos 1, eos 2, vocab 32768).
+pub const MOONSHINE_BOS_ID: i64 = 1;
+pub const MOONSHINE_EOS_ID: i64 = 2;
+pub const MOONSHINE_VOCAB_SIZE: usize = 32_768;
+/// Hard stop for one window's greedy loop (far past any 8 s utterance).
+pub const MOONSHINE_MAX_NEW_TOKENS: usize = 96;
+/// Tail window re-transcribed on every hop (8 s keeps encoder inference
+/// well under the update cadence; see the latency test).
+pub const MOONSHINE_WINDOW_SECONDS: f32 = 8.0;
+/// New audio per inference hop (2 s): the sub-300 ms cadence budget is met
+/// by running at most one ~100 ms inference per hop.
+pub const MOONSHINE_HOP_SAMPLES: usize = 32_000;
+/// Skip inference entirely when the tail is quieter than this (dBFS):
+/// saves CPU and keeps silence/garbage tokens out of the aligner.
+pub const MOONSHINE_SILENCE_DBFS: f32 = -50.0;
+/// Absolute input cap for one encoder run (30 s of 16 kHz mono).
+pub const MOONSHINE_MAX_SAMPLES: usize = 480_000;
+/// Moonshine decoder depth (6 layers × decoder/encoder k/v = 24 tensors).
+const MOONSHINE_LAYERS: usize = 6;
+/// Present/past tensor kinds in layer order.
+const MOONSHINE_KV_KINDS: [&str; 4] =
+    ["decoder.key", "decoder.value", "encoder.key", "encoder.value"];
+
 /// One transcript update from the worker thread.
 #[derive(Debug, Clone)]
 pub struct TranscriptEvent {
@@ -47,8 +90,10 @@ pub struct TranscriptEvent {
 pub enum AsrStatus {
     /// Session live on the worker thread.
     Ready {
-        /// Model file backing the session.
+        /// Model file backing the session (encoder for Moonshine).
         model_path: PathBuf,
+        /// Which inference path the worker runs.
+        backend: AsrBackend,
     },
     /// No inference: recording and fallback paths continue regardless.
     Unavailable {
@@ -57,6 +102,49 @@ pub enum AsrStatus {
         /// Model filenames probed (for "where do I put the file" UI).
         searched: Vec<PathBuf>,
     },
+}
+
+/// Which inference path a ready runner uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsrBackend {
+    /// Moonshine tiny encoder + merged KV-cache decoder + BPE detokenizer.
+    Moonshine,
+    /// Single-file logits model with greedy CTC decode + vocab sidecar.
+    Ctc,
+}
+
+/// The three files a Moonshine load needs, resolved in one directory.
+#[derive(Debug, Clone)]
+pub struct MoonshineFiles {
+    pub encoder: PathBuf,
+    pub decoder: PathBuf,
+    pub tokenizer: PathBuf,
+}
+
+/// First candidate triple present in `dir`, or `None` when any leg is
+/// missing. Pure filesystem probing — never touches the network.
+pub fn find_moonshine_in(dir: &Path) -> Option<MoonshineFiles> {
+    let pick = |cands: &[&str]| cands.iter().map(|c| dir.join(c)).find(|p| p.is_file());
+    Some(MoonshineFiles {
+        encoder: pick(&MOONSHINE_ENCODER_CANDIDATES)?,
+        decoder: pick(&MOONSHINE_DECODER_CANDIDATES)?,
+        tokenizer: pick(&MOONSHINE_TOKENIZER_CANDIDATES)?,
+    })
+}
+
+/// Filenames probed for either backend (for "model missing" diagnostics).
+fn searched_all() -> Vec<PathBuf> {
+    let mut v = searched_paths(&ASR_MODEL_CANDIDATES);
+    for cands in [
+        MOONSHINE_ENCODER_CANDIDATES.as_slice(),
+        MOONSHINE_DECODER_CANDIDATES.as_slice(),
+        MOONSHINE_TOKENIZER_CANDIDATES.as_slice(),
+    ] {
+        for c in cands {
+            v.push(core_state::model_dir().map(|d| d.join(c)).unwrap_or_else(|| PathBuf::from(c)));
+        }
+    }
+    v
 }
 
 /// Sliding 16 kHz mono window: keeps the newest `cap` samples, drops the
@@ -187,20 +275,89 @@ impl AsrRunner {
     }
 
     /// Load probing `dir` instead of the shared model dir (also the
-    /// hermetic seam the tests use).
+    /// hermetic seam the tests use). Prefers the Moonshine triple when all
+    /// three files are present, else falls back to a single CTC logits
+    /// model, else reports [`AsrStatus::Unavailable`].
     pub fn try_load_from(dir: &Path) -> Self {
+        if let Some(files) = find_moonshine_in(dir) {
+            return Self::load_moonshine(&files);
+        }
         match core_state::find_model_in(dir, &ASR_MODEL_CANDIDATES) {
-            Some(path) => Self::load_file(&path),
+            Some(path) => Self::load_ctc_file(&path),
             None => Self::unavailable(
                 format!("no ASR model file in {}", dir.display()),
-                searched_paths(&ASR_MODEL_CANDIDATES),
+                searched_all(),
             ),
         }
     }
 
     /// Attempt to build a session from an explicit file (used by
-    /// `try_load_from` and the model drawer).
+    /// `try_load_from` and the model drawer). When the file's directory
+    /// holds a full Moonshine triple it loads that; otherwise the file
+    /// itself is treated as a single CTC logits model.
     pub fn load_file(path: &Path) -> Self {
+        if let Some(dir) = path.parent() {
+            if let Some(files) = find_moonshine_in(dir) {
+                return Self::load_moonshine(&files);
+            }
+        }
+        Self::load_ctc_file(path)
+    }
+
+    /// Moonshine path: encoder + merged decoder + tokenizer, own worker.
+    pub fn load_moonshine(files: &MoonshineFiles) -> Self {
+        let recognizer = match MoonshineRecognizer::load(
+            &files.encoder,
+            &files.decoder,
+            &files.tokenizer,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return Self::unavailable(
+                    format!("moonshine load failed: {e}"),
+                    searched_all(),
+                );
+            }
+        };
+        let (audio_tx, audio_rx) = crossbeam_channel::bounded::<Vec<f32>>(AUDIO_CHAN_CAP);
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<TranscriptEvent>(EVENT_CHAN_CAP);
+        let stop = Arc::new(AtomicBool::new(false));
+        let last_error = Arc::new(Mutex::new(None::<String>));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            let last_error = Arc::clone(&last_error);
+            std::thread::Builder::new()
+                .name("lenspeak-asr".to_string())
+                .spawn(move || {
+                    moonshine_worker_loop(&stop, audio_rx, &event_tx, recognizer, &last_error);
+                })
+                .ok()
+        };
+        if worker.is_none() {
+            return Self::unavailable(
+                format!(
+                    "moonshine model found but the ASR thread failed to spawn ({})",
+                    files.encoder.display()
+                ),
+                searched_all(),
+            );
+        }
+        Self {
+            status: AsrStatus::Ready {
+                model_path: files.encoder.clone(),
+                backend: AsrBackend::Moonshine,
+            },
+            audio_tx: Some(audio_tx),
+            event_rx: Some(event_rx),
+            worker,
+            stop,
+            dropped_chunks: Arc::new(AtomicU64::new(0)),
+            last_error,
+        }
+    }
+
+    /// Single-file CTC logits path (Sherpa-zipformer style).
+    pub fn load_ctc_file(path: &Path) -> Self {
         let (_env, mut session) = match build_ort_session(path) {
             Ok(pair) => pair,
             Err(e) => {
@@ -251,7 +408,7 @@ impl AsrRunner {
             std::thread::Builder::new()
                 .name("lenspeak-asr".to_string())
                 .spawn(move || {
-                    worker_loop(
+                    ctc_worker_loop(
                         &stop,
                         audio_rx,
                         &event_tx,
@@ -272,7 +429,10 @@ impl AsrRunner {
             );
         }
         Self {
-            status: AsrStatus::Ready { model_path: path.to_path_buf() },
+            status: AsrStatus::Ready {
+                model_path: path.to_path_buf(),
+                backend: AsrBackend::Ctc,
+            },
             audio_tx: Some(audio_tx),
             event_rx: Some(event_rx),
             worker,
@@ -356,10 +516,11 @@ impl Drop for AsrRunner {
     }
 }
 
-/// Worker body: accumulate the sliding window, run inference about once per
-/// second of new audio, greedy-decode float logits, emit partials.
+/// Worker body for the CTC path: accumulate the sliding window, run
+/// inference about once per second of new audio, greedy-decode float
+/// logits, emit partials.
 #[allow(clippy::too_many_arguments)]
-fn worker_loop(
+fn ctc_worker_loop(
     stop: &AtomicBool,
     audio_rx: crossbeam_channel::Receiver<Vec<f32>>,
     event_tx: &crossbeam_channel::Sender<TranscriptEvent>,
@@ -452,6 +613,450 @@ fn worker_loop(
     }
 }
 
+/// Decode-only BPE vocabulary for Moonshine tiny: id → surface piece.
+/// Built from the `onnx-community/moonshine-tiny-ONNX` `tokenizer.json`
+/// (`model.vocab` plus `added_tokens` overlay, 32768 ids total).
+#[derive(Debug, Clone)]
+pub struct MoonshineVocab {
+    tokens: Vec<String>,
+}
+
+impl MoonshineVocab {
+    /// Parse `tokenizer.json` into an id-indexed table. Fails loudly on a
+    /// missing file, bad JSON, or an empty vocab — never silently empty.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("tokenizer {}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("tokenizer {}: {e}", path.display()))
+    }
+
+    /// Parse in-memory JSON (the file-IO-free core, unit-tested directly).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("bad json: {e}"))?;
+        let mut tokens = vec![String::new(); MOONSHINE_VOCAB_SIZE];
+        let mut filled = 0usize;
+        if let Some(map) = v.get("model").and_then(|m| m.get("vocab")).and_then(|x| x.as_object()) {
+            for (piece, id) in map {
+                let id = id.as_u64().ok_or_else(|| format!("non-numeric id for {piece:?}"))? as usize;
+                if id < MOONSHINE_VOCAB_SIZE {
+                    if tokens[id].is_empty() {
+                        filled += 1;
+                    }
+                    tokens[id] = piece.clone();
+                }
+            }
+        }
+        if let Some(added) = v.get("added_tokens").and_then(|a| a.as_array()) {
+            for entry in added {
+                let (Some(id), Some(content)) = (
+                    entry.get("id").and_then(|i| i.as_u64()),
+                    entry.get("content").and_then(|c| c.as_str()),
+                ) else {
+                    continue;
+                };
+                let id = id as usize;
+                if id < MOONSHINE_VOCAB_SIZE {
+                    if tokens[id].is_empty() {
+                        filled += 1;
+                    }
+                    tokens[id] = content.to_string();
+                }
+            }
+        }
+        if filled == 0 {
+            return Err("no vocabulary entries found".to_string());
+        }
+        // Sanity: the base model must carry the BOS/EOS markers.
+        if tokens[MOONSHINE_BOS_ID as usize] != "<s>" || tokens[MOONSHINE_EOS_ID as usize] != "</s>" {
+            return Err(format!(
+                "unexpected BOS/EOS pieces: {:?} / {:?}",
+                tokens[MOONSHINE_BOS_ID as usize], tokens[MOONSHINE_EOS_ID as usize]
+            ));
+        }
+        Ok(Self { tokens })
+    }
+
+    /// Number of non-empty entries (32768 for the real tokenizer).
+    pub fn len_entries(&self) -> usize {
+        self.tokens.iter().filter(|t| !t.is_empty()).count()
+    }
+
+    /// Detokenize greedy ids: skip specials (`<s>`, `</s>`, `<<ST_*>>`,
+    /// `<unk>`), expand `<0xNN>` byte fallbacks, join, turn `▁` into a
+    /// space, trim. Out-of-range ids are skipped, never panicking.
+    pub fn decode(&self, ids: &[i64]) -> String {
+        let mut bytes: Vec<u8> = Vec::new();
+        for &id in ids {
+            if id == MOONSHINE_BOS_ID || id == MOONSHINE_EOS_ID {
+                continue;
+            }
+            if id < 0 || id >= MOONSHINE_VOCAB_SIZE as i64 {
+                continue;
+            }
+            let piece = &self.tokens[id as usize];
+            if piece.is_empty() || piece == "<unk>" {
+                continue;
+            }
+            if piece.starts_with("<<") && piece.ends_with(">>") {
+                continue; // task/prompt specials (<<ST_0>> …)
+            }
+            if piece.starts_with("<0x") && piece.ends_with('>') {
+                if let Ok(b) = u8::from_str_radix(&piece[3..piece.len() - 1], 16) {
+                    bytes.push(b);
+                    continue;
+                }
+            }
+            bytes.extend_from_slice(piece.as_bytes());
+        }
+        String::from_utf8_lossy(&bytes).replace('▁', " ").trim().to_string()
+    }
+}
+
+/// One Moonshine transcription of a window.
+#[derive(Debug, Clone)]
+pub struct MoonshineTranscript {
+    /// Detokenized text (may be empty for silence/garbage windows).
+    pub text: String,
+    /// Mean top-1 softmax probability over the generated tokens.
+    pub confidence: f32,
+    /// Encoder wall time (ms), for RTF reporting.
+    pub encode_ms: f64,
+    /// Decoder-loop wall time (ms), for RTF reporting.
+    pub decode_ms: f64,
+    /// Generated tokens excluding BOS (EOS included in the count when hit).
+    pub tokens: usize,
+}
+
+/// Moonshine tiny recognizer: encoder + merged KV-cache decoder sessions
+/// plus the decode-only vocab. Owns both sessions; `transcribe` needs
+/// `&mut` (ort sessions are single-threaded).
+pub struct MoonshineRecognizer {
+    encoder: ort::session::Session,
+    decoder: ort::session::Session,
+    enc_in: String,
+    enc_out: String,
+    past_in_names: Vec<String>,
+    present_out_names: Vec<String>,
+    vocab: MoonshineVocab,
+    max_new_tokens: usize,
+}
+
+impl std::fmt::Debug for MoonshineRecognizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoonshineRecognizer")
+            .field("enc_in", &self.enc_in)
+            .field("enc_out", &self.enc_out)
+            .field("past_inputs", &self.past_in_names.len())
+            .field("present_outputs", &self.present_out_names.len())
+            .field("vocab_entries", &self.vocab.len_entries())
+            .field("max_new_tokens", &self.max_new_tokens)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MoonshineRecognizer {
+    /// Load encoder + merged decoder + tokenizer, verifying every expected
+    /// tensor name up front so a mismatched export fails here — not
+    /// mid-stream on the worker thread.
+    pub fn load(encoder_path: &Path, decoder_path: &Path, tokenizer_path: &Path) -> Result<Self, String> {
+        let (_env, encoder) = crate::audio::build_ort_session(encoder_path)?;
+        let (_env, decoder) = crate::audio::build_ort_session(decoder_path)?;
+        let enc_inputs: Vec<String> =
+            encoder.inputs().iter().map(|o| o.name().to_string()).collect();
+        if !enc_inputs.iter().any(|n| n == "input_values") {
+            return Err(format!(
+                "{}: missing encoder input 'input_values' (got {enc_inputs:?})",
+                encoder_path.display()
+            ));
+        }
+        let enc_outputs: Vec<String> =
+            encoder.outputs().iter().map(|o| o.name().to_string()).collect();
+        if !enc_outputs.iter().any(|n| n == "last_hidden_state") {
+            return Err(format!(
+                "{}: missing encoder output 'last_hidden_state' (got {enc_outputs:?})",
+                encoder_path.display()
+            ));
+        }
+        let dec_inputs: Vec<String> =
+            decoder.inputs().iter().map(|o| o.name().to_string()).collect();
+        for need in ["input_ids", "encoder_hidden_states", "use_cache_branch"] {
+            if !dec_inputs.iter().any(|n| n == need) {
+                return Err(format!(
+                    "{}: missing decoder input {need:?} (got {dec_inputs:?})",
+                    decoder_path.display()
+                ));
+            }
+        }
+        let dec_outputs: Vec<String> =
+            decoder.outputs().iter().map(|o| o.name().to_string()).collect();
+        if !dec_outputs.iter().any(|n| n == "logits") {
+            return Err(format!(
+                "{}: missing decoder output 'logits' (got {dec_outputs:?})",
+                decoder_path.display()
+            ));
+        }
+        // 6 layers × decoder/encoder k/v, in fixed order.
+        let mut past_in_names = Vec::with_capacity(MOONSHINE_LAYERS * 4);
+        let mut present_out_names = Vec::with_capacity(MOONSHINE_LAYERS * 4);
+        for layer in 0..MOONSHINE_LAYERS {
+            for kind in MOONSHINE_KV_KINDS {
+                let past = format!("past_key_values.{layer}.{kind}");
+                let present = format!("present.{layer}.{kind}");
+                if !dec_inputs.iter().any(|n| n == &past) {
+                    return Err(format!(
+                        "{}: missing decoder past input {past:?}",
+                        decoder_path.display()
+                    ));
+                }
+                if !dec_outputs.iter().any(|n| n == &present) {
+                    return Err(format!(
+                        "{}: missing decoder present output {present:?}",
+                        decoder_path.display()
+                    ));
+                }
+                past_in_names.push(past);
+                present_out_names.push(present);
+            }
+        }
+        let vocab = MoonshineVocab::load(tokenizer_path)?;
+        Ok(Self {
+            encoder,
+            decoder,
+            enc_in: "input_values".to_string(),
+            enc_out: "last_hidden_state".to_string(),
+            past_in_names,
+            present_out_names,
+            vocab,
+            max_new_tokens: MOONSHINE_MAX_NEW_TOKENS,
+        })
+    }
+
+    /// Override the generation cap (tests use a small number).
+    pub fn set_max_new_tokens(&mut self, n: usize) {
+        self.max_new_tokens = n.max(1);
+    }
+
+    /// Transcribe one 16 kHz mono window: encoder run, then a greedy
+    /// autoregressive decoder loop with KV cache. Windows shorter than
+    /// [`ASR_MIN_WINDOW_SAMPLES`] yield empty text (not an error); longer
+    /// than [`MOONSHINE_MAX_SAMPLES`] are tail-truncated.
+    pub fn transcribe(&mut self, pcm: &[f32]) -> Result<MoonshineTranscript, String> {
+        use ort::session::SessionInputValue;
+        use ort::value::Tensor;
+
+        if pcm.len() < ASR_MIN_WINDOW_SAMPLES {
+            return Ok(MoonshineTranscript {
+                text: String::new(),
+                confidence: 0.0,
+                encode_ms: 0.0,
+                decode_ms: 0.0,
+                tokens: 0,
+            });
+        }
+        let pcm = if pcm.len() > MOONSHINE_MAX_SAMPLES {
+            &pcm[pcm.len() - MOONSHINE_MAX_SAMPLES..]
+        } else {
+            pcm
+        };
+
+        let t0 = std::time::Instant::now();
+        let input =
+            Tensor::<f32>::from_array(([1usize, pcm.len()], pcm.to_vec()))
+                .map_err(|e| format!("moonshine encoder input: {e}"))?;
+        let enc_out = self
+            .encoder
+            .run(ort::inputs![self.enc_in.clone() => input])
+            .map_err(|e| format!("moonshine encoder: {e}"))?;
+        let encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let (enc_shape, enc_data) = enc_out[self.enc_out.as_str()]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("moonshine encoder output: {e}"))?;
+        if enc_shape.len() != 3 || enc_shape[0] != 1 || enc_shape[2] != 288 {
+            return Err(format!(
+                "moonshine encoder returned shape {enc_shape:?}; want [1, seq, 288]"
+            ));
+        }
+        let enc_seq = enc_shape[1] as usize;
+        let enc_vec = enc_data.to_vec();
+
+        let t0 = std::time::Instant::now();
+        // First-step dummy pasts (zero-length; the uncached branch ignores
+        // them and computes fresh KVs from `encoder_hidden_states`).
+        let mut pasts: Vec<(String, Vec<f32>, i64)> = self
+            .past_in_names
+            .iter()
+            .map(|n| (n.clone(), Vec::new(), 0i64))
+            .collect();
+        // Encoder KVs captured from the first (uncached) step: the cached
+        // branch emits empty encoder placeholders, so these pinned copies
+        // are fed back on every later step instead.
+        let mut pinned_encoder: Option<Vec<(String, Vec<f32>, i64)>> = None;
+        let mut ids: Vec<i64> = vec![MOONSHINE_BOS_ID];
+        let mut use_cache = false;
+        let mut conf_sum = 0.0f32;
+        let mut steps = 0usize;
+        loop {
+            let last = *ids.last().expect("ids never empty");
+            let input_ids =
+                Tensor::<i64>::from_array(([1usize, 1], vec![last]))
+                    .map_err(|e| format!("moonshine input_ids: {e}"))?;
+            let enc_hs =
+                Tensor::<f32>::from_array(([1usize, enc_seq, 288], enc_vec.clone()))
+                    .map_err(|e| format!("moonshine encoder_hidden_states: {e}"))?;
+            let branch = Tensor::<bool>::from_array(([1usize], vec![use_cache]))
+                .map_err(|e| format!("moonshine use_cache_branch: {e}"))?;
+            let mut ort_inputs: Vec<(String, SessionInputValue)> = vec![
+                ("input_ids".to_string(), input_ids.into()),
+                ("encoder_hidden_states".to_string(), enc_hs.into()),
+                ("use_cache_branch".to_string(), branch.into()),
+            ];
+            for (name, data, seq) in &pasts {
+                let tensor = Tensor::<f32>::from_array(
+                    ([1usize, 8, *seq as usize, 36], data.clone()),
+                )
+                .map_err(|e| format!("moonshine past {name}: {e}"))?;
+                ort_inputs.push((name.clone(), tensor.into()));
+            }
+            let outs = self
+                .decoder
+                .run(ort_inputs)
+                .map_err(|e| format!("moonshine decoder: {e}"))?;
+            let (log_shape, log_data) = outs["logits"]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| format!("moonshine logits: {e}"))?;
+            if log_shape.len() != 3 || log_shape[2] != MOONSHINE_VOCAB_SIZE as i64 {
+                return Err(format!(
+                    "moonshine logits shape {log_shape:?}; want [1, seq, 32768]"
+                ));
+            }
+            let row = &log_data[log_data.len() - MOONSHINE_VOCAB_SIZE..];
+            let mut best = 0usize;
+            let mut best_val = row[0];
+            for (i, &v) in row.iter().enumerate().skip(1) {
+                if v > best_val {
+                    best_val = v;
+                    best = i;
+                }
+            }
+            let denom: f32 = row.iter().map(|v| (v - best_val).exp()).sum();
+            conf_sum += 1.0 / denom.max(f32::MIN_POSITIVE);
+            ids.push(best as i64);
+            steps += 1;
+            let mut next_pasts = Vec::with_capacity(self.present_out_names.len());
+            for (past_name, present_name) in
+                self.past_in_names.iter().zip(self.present_out_names.iter())
+            {
+                let (pshape, pdata) = outs[present_name.as_str()]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("moonshine {present_name}: {e}"))?;
+                if pshape.len() != 4 {
+                    return Err(format!(
+                        "moonshine {present_name} shape {pshape:?}; want rank 4"
+                    ));
+                }
+                next_pasts.push((past_name.clone(), pdata.to_vec(), pshape[2]));
+            }
+            pasts = next_pasts;
+            if steps == 1 {
+                pinned_encoder = Some(
+                    pasts
+                        .iter()
+                        .filter(|(n, _, _)| {
+                            n.contains(".encoder.key") || n.contains(".encoder.value")
+                        })
+                        .cloned()
+                        .collect(),
+                );
+            }
+            if let Some(pinned) = &pinned_encoder {
+                for (name, data, seq) in pasts.iter_mut() {
+                    if name.contains(".encoder.key") || name.contains(".encoder.value") {
+                        let src = pinned
+                            .iter()
+                            .find(|(n, _, _)| n == name)
+                            .expect("pinned encoder covers every encoder past");
+                        *data = src.1.clone();
+                        *seq = src.2;
+                    }
+                }
+            }
+            use_cache = true;
+            if best as i64 == MOONSHINE_EOS_ID || steps >= self.max_new_tokens {
+                break;
+            }
+        }
+        let decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let text = self.vocab.decode(&ids);
+        Ok(MoonshineTranscript {
+            confidence: if steps == 0 { 0.0 } else { conf_sum / steps as f32 },
+            encode_ms,
+            decode_ms,
+            tokens: steps,
+            text,
+        })
+    }
+}
+
+/// True when the tail window is digital-quiet: skip the encoder run.
+pub fn tail_is_silence(tail: &[f32]) -> bool {
+    crate::audio::dbfs_of_rms(crate::audio::rms_of(tail)) < MOONSHINE_SILENCE_DBFS
+}
+
+/// Worker body for the Moonshine path: sliding 8 s tail, one inference per
+/// 2 s of new audio, silence-skipped, full-tail partials per hop. The
+/// aligner downstream dedupes re-emitted prefixes (repeats/ad-libs hold).
+fn moonshine_worker_loop(
+    stop: &AtomicBool,
+    audio_rx: crossbeam_channel::Receiver<Vec<f32>>,
+    event_tx: &crossbeam_channel::Sender<TranscriptEvent>,
+    mut recognizer: MoonshineRecognizer,
+    last_error: &Mutex<Option<String>>,
+) {
+    let mut window = SlidingWindow::new((ASR_SAMPLE_RATE as f32 * ASR_WINDOW_SECONDS) as usize);
+    let mut since_emit = 0usize;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match audio_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(chunk) => {
+                since_emit += chunk.len();
+                window.push(&chunk);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+        while let Ok(chunk) = audio_rx.try_recv() {
+            since_emit += chunk.len();
+            window.push(&chunk);
+        }
+        if since_emit < MOONSHINE_HOP_SAMPLES || window.len() < ASR_MIN_WINDOW_SAMPLES {
+            continue;
+        }
+        since_emit = 0;
+        let tail = window.tail((ASR_SAMPLE_RATE as f32 * MOONSHINE_WINDOW_SECONDS) as usize);
+        if tail_is_silence(&tail) {
+            continue;
+        }
+        match recognizer.transcribe(&tail) {
+            Ok(t) => {
+                if t.text.is_empty() {
+                    continue;
+                }
+                let _ = event_tx.try_send(TranscriptEvent {
+                    text: t.text,
+                    is_final: false,
+                    confidence: t.confidence,
+                });
+            }
+            Err(e) => {
+                *last_error.lock() = Some(e);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,10 +1106,22 @@ mod tests {
         match runner.status() {
             AsrStatus::Unavailable { reason, searched } => {
                 assert!(reason.contains("no ASR model file"), "{reason}");
-                assert_eq!(searched.len(), ASR_MODEL_CANDIDATES.len());
-                for candidate in ASR_MODEL_CANDIDATES {
+                // Both the CTC singles and the Moonshine triple are probed.
+                assert_eq!(
+                    searched.len(),
+                    ASR_MODEL_CANDIDATES.len()
+                        + MOONSHINE_ENCODER_CANDIDATES.len()
+                        + MOONSHINE_DECODER_CANDIDATES.len()
+                        + MOONSHINE_TOKENIZER_CANDIDATES.len()
+                );
+                for candidate in ASR_MODEL_CANDIDATES
+                    .iter()
+                    .chain(MOONSHINE_ENCODER_CANDIDATES.iter())
+                    .chain(MOONSHINE_DECODER_CANDIDATES.iter())
+                    .chain(MOONSHINE_TOKENIZER_CANDIDATES.iter())
+                {
                     assert!(
-                        searched.iter().any(|p| p.file_name().is_some_and(|n| n == candidate)),
+                        searched.iter().any(|p| p.file_name().is_some_and(|n| n == *candidate)),
                         "searched must include {candidate}: {searched:?}"
                     );
                 }
@@ -547,5 +1164,231 @@ mod tests {
         std::fs::write(&vocab, "hello\nworld\n").unwrap();
         assert_eq!(find_vocab_for(&model), Some(vocab));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Minimal synthetic tokenizer exercising the decode rules without the
+    /// 3.8 MB real file.
+    fn tiny_tokenizer_json() -> String {
+        let mut vocab = String::from(
+            r#"{"model":{"vocab":{"<s>":1,"</s>":2,"<unk>":0,"<0x20>":3,"▁hello":10,"world":11}},"added_tokens":["#,
+        );
+        let entries: Vec<String> = [1u32, 2, 0, 32000]
+            .iter()
+            .map(|id| {
+                let content = match id {
+                    1 => "<s>",
+                    2 => "</s>",
+                    0 => "<unk>",
+                    _ => "<<ST_0>>",
+                };
+                format!(r#"{{"id":{id},"content":{content:?}}}"#)
+            })
+            .collect();
+        vocab.push_str(&entries.join(","));
+        vocab.push_str("]}");
+        vocab
+    }
+
+    #[test]
+    fn moonshine_vocab_parses_and_decodes() {
+        let vocab = MoonshineVocab::parse(&tiny_tokenizer_json()).unwrap();
+        // hello + byte-fallback space + world; specials skipped.
+        assert_eq!(vocab.decode(&[1, 10, 3, 11, 2]), "hello world");
+        assert_eq!(vocab.decode(&[1]), "");
+        assert_eq!(vocab.decode(&[32000, 10]), "hello");
+        assert_eq!(vocab.decode(&[0, 10]), "hello");
+        assert_eq!(vocab.decode(&[99999, 10]), "hello");
+        assert_eq!(vocab.decode(&[]), "");
+    }
+
+    #[test]
+    fn moonshine_vocab_rejects_garbage() {
+        assert!(MoonshineVocab::parse("not json").is_err());
+        assert!(MoonshineVocab::parse(r#"{"model":{"vocab":{}}}"#).is_err());
+        // Right shape, wrong markers: must not silently mis-decode.
+        assert!(MoonshineVocab::parse(
+            r#"{"model":{"vocab":{"<s>":5,"</s>":6}},"added_tokens":[]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn moonshine_triple_discovery_needs_all_three_legs() {
+        let dir = std::env::temp_dir().join("lenspeak-test-asr-triple-zzz");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(find_moonshine_in(&dir).is_none());
+        std::fs::write(dir.join(MOONSHINE_ENCODER_CANDIDATES[0]), b"e").unwrap();
+        assert!(find_moonshine_in(&dir).is_none());
+        std::fs::write(dir.join(MOONSHINE_DECODER_CANDIDATES[0]), b"d").unwrap();
+        assert!(find_moonshine_in(&dir).is_none(), "tokenizer still missing");
+        std::fs::write(dir.join(MOONSHINE_TOKENIZER_CANDIDATES[0]), b"{}").unwrap();
+        let found = find_moonshine_in(&dir).expect("complete triple");
+        assert_eq!(found.encoder, dir.join(MOONSHINE_ENCODER_CANDIDATES[0]));
+        assert_eq!(found.decoder, dir.join(MOONSHINE_DECODER_CANDIDATES[0]));
+        // Garbage triple must not go Ready: load fails with a cause.
+        let runner = AsrRunner::try_load_from(&dir);
+        assert!(!runner.is_ready());
+        match runner.status() {
+            AsrStatus::Unavailable { reason, .. } => {
+                assert!(reason.contains("moonshine load failed"), "{reason}");
+            }
+            AsrStatus::Ready { .. } => panic!("garbage triple must not load"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tail_silence_gate_tracks_level() {
+        assert!(tail_is_silence(&[0.0; 16000]));
+        assert!(tail_is_silence(&vec![0.001; 16000]));
+        // Loud 440 Hz tone at 0.3 amplitude: ~-13 dBFS, clearly speech.
+        let tone: Vec<f32> = (0..16000)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.3)
+            .collect();
+        assert!(!tail_is_silence(&tone));
+    }
+
+    /// Real-model tests below run only when `LENSPEAK_TEST_MODELS_DIR`
+    /// points at a directory holding the Moonshine triple
+    /// (`moonshine_tiny_encoder.onnx`, `moonshine_tiny_decoder_merged.onnx`,
+    /// `moonshine_tiny_tokenizer.json`) plus the `test_sentence_16k.wav`
+    /// fixture. Otherwise they skip cleanly — CI without models stays
+    /// green, and local runs prove the full path.
+    fn real_models_dir() -> Option<std::path::PathBuf> {
+        let dir: std::path::PathBuf = std::env::var("LENSPEAK_TEST_MODELS_DIR").ok()?.into();
+        if find_moonshine_in(&dir).is_some() && dir.join("test_sentence_16k.wav").is_file() {
+            Some(dir)
+        } else {
+            None
+        }
+    }
+
+    fn read_fixture_wav(dir: &std::path::Path) -> Vec<f32> {
+        let path = dir.join("test_sentence_16k.wav");
+        let mut reader = hound::WavReader::open(&path).unwrap();
+        let spec = reader.spec();
+        assert_eq!((spec.sample_rate, spec.channels), (16_000, 1), "{spec:?}");
+        reader.samples::<i16>().map(|s| s.unwrap() as f32 / 32768.0).collect()
+    }
+
+    /// Word error rate of `hyp` against `reference` (both already
+    /// lowercase, punctuation-stripped, whitespace-split here).
+    fn wer(reference: &str, hyp: &str) -> f32 {
+        let r: Vec<&str> = reference.split_whitespace().collect();
+        let h: Vec<&str> = hyp.split_whitespace().collect();
+        if r.is_empty() {
+            return if h.is_empty() { 0.0 } else { 1.0 };
+        }
+        let (mut prev, mut cur) = (
+            (0..=h.len()).map(|x| x as u32).collect::<Vec<_>>(),
+            vec![0u32; h.len() + 1],
+        );
+        for (i, rw) in r.iter().enumerate() {
+            cur[0] = i as u32 + 1;
+            for (j, hw) in h.iter().enumerate() {
+                cur[j + 1] = (prev[j] + u32::from(rw != hw)).min(prev[j + 1] + 1).min(cur[j] + 1);
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        prev[h.len()] as f32 / r.len() as f32
+    }
+
+    const KNOWN_SENTENCE: &str =
+        "the quick brown fox jumped over the lazy dog near the quiet river bank";
+
+    fn normalize_transcript(text: &str) -> String {
+        text.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn moonshine_transcribes_speech_fixture() {
+        let Some(dir) = real_models_dir() else {
+            eprintln!("SKIP: set LENSPEAK_TEST_MODELS_DIR for the real-model ASR test");
+            return;
+        };
+        let files = find_moonshine_in(&dir).unwrap();
+        let mut rec = MoonshineRecognizer::load(&files.encoder, &files.decoder, &files.tokenizer)
+            .expect("real triple must load");
+        let pcm = read_fixture_wav(&dir);
+        assert!(pcm.len() > 16_000, "fixture must hold seconds of audio");
+        let t0 = std::time::Instant::now();
+        let t = rec.transcribe(&pcm).expect("real transcribe must succeed");
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "moonshine: {:?} (enc {:.0} ms + dec {:.0} ms, {} tokens, conf {:.3})",
+            t.text, t.encode_ms, t.decode_ms, t.tokens, t.confidence
+        );
+        assert!(!t.text.is_empty(), "speech must decode to words");
+        assert!(t.confidence > 0.3, "confidence={}", t.confidence);
+        let hyp = normalize_transcript(&t.text);
+        assert!(
+            hyp.contains("quick brown fox"),
+            "key phrase missing: {hyp:?}"
+        );
+        let rate = wer(KNOWN_SENTENCE, &hyp);
+        assert!(rate < 0.30, "WER {rate:.3} too high: {hyp:?}");
+        // Real-time factor: 5.7 s of audio must transcribe far faster than
+        // real time even on this CPU (debug or release).
+        let audio_ms = pcm.len() as f64 / 16.0;
+        assert!(
+            wall_ms < audio_ms,
+            "slower than real time: {wall_ms:.0} ms for {audio_ms:.0} ms of audio"
+        );
+        eprintln!("RTF: {:.3}x", audio_ms / wall_ms);
+    }
+
+    #[test]
+    fn moonshine_runner_emits_transcript_event() {
+        let Some(dir) = real_models_dir() else {
+            eprintln!("SKIP: set LENSPEAK_TEST_MODELS_DIR for the runner test");
+            return;
+        };
+        let runner = AsrRunner::try_load_from(&dir);
+        match runner.status() {
+            AsrStatus::Ready { backend, .. } => assert_eq!(*backend, AsrBackend::Moonshine),
+            AsrStatus::Unavailable { reason, .. } => panic!("triple present: {reason}"),
+        }
+        let pcm = read_fixture_wav(&dir);
+        // Stream the fixture in mic-sized chunks, then wait for the hop.
+        for chunk in pcm.chunks(4096) {
+            assert!(runner.push_audio(chunk));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut got: Option<TranscriptEvent> = None;
+        while std::time::Instant::now() < deadline {
+            // Keep the window fed so the hop cadence trips (drops are
+            // fine — the channel is bounded by design).
+            for chunk in pcm.chunks(16384) {
+                let _ = runner.push_audio(chunk);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                for ev in runner.drain_events() {
+                    if !ev.text.is_empty() {
+                        got = Some(ev);
+                        break;
+                    }
+                }
+                if got.is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if got.is_some() {
+                break;
+            }
+        }
+        let ev = got.expect("runner must emit a transcript for speech");
+        eprintln!("runner event: {:?} (conf {:.3})", ev.text, ev.confidence);
+        assert!(normalize_transcript(&ev.text).contains("quick brown fox"));
+        // Silence in: no crash, error stays clear.
+        assert!(runner.take_last_error().is_none());
     }
 }
