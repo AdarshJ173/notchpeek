@@ -473,9 +473,11 @@ fn start_encode(
 // AI stage helpers (each: try models, else notice + fallback).
 // ---------------------------------------------------------------------------
 
-/// Depth Anything V2 (generic, shape-gated): 518×518 ImageNet-normalized
-/// input, first output as the depth map, min-max normalized to 0..1 at the
-/// frame's aspect. Returns `None` (with a notice) when the model is absent.
+/// Depth Anything V2 (generic, shape-gated): ImageNet-normalized input at
+/// the model's own resolution, first output as the depth map, min-max
+/// normalized to 0..1 at the frame's aspect. `rgb` is RGB triplets
+/// (`w*h*3` bytes, NOT RGBA). Returns `None` (with a notice) when the
+/// model is absent.
 fn depth_map_opt(
     registry: &ModelRegistry,
     rgb: &[u8],
@@ -628,7 +630,8 @@ fn nms(mut boxes: Vec<(crate::face::FaceBox, f32)>) -> Vec<(crate::face::FaceBox
     kept
 }
 
-/// Run UltraFace when its file is ready. Returns normalized boxes.
+/// Run UltraFace when its file is ready. `rgb` is RGB triplets
+/// (`w*h*3` bytes, NOT RGBA). Returns normalized boxes.
 /// Shape-gated: scores `[1,N,2]`, boxes `[1,N,4]` with N >= 1.
 fn ultraface_detect(rgb: &[u8], w: u32, h: u32) -> Result<Vec<crate::face::FaceBox>, String> {
     use crate::face::FaceBox;
@@ -848,8 +851,9 @@ impl MasterJob {
         }
         if self.options.bokeh != BokehMode::Off
             && !registry.is_ready("depth_anything_v2_small")
+            && !registry.is_ready("rvm_mobilenetv3")
         {
-            notices.push("bokeh on but Depth Anything V2 missing: P2 passes through".to_string());
+            notices.push("bokeh on but no depth/matte model ready: P2 passes through".to_string());
         }
         if self.options.face_strength > 0.0 && !registry.is_ready("ultraface_rfb640") {
             notices.push(
@@ -902,6 +906,27 @@ impl MasterJob {
         let mut rgb = vec![0u8; frame_bytes];
         let t_video = Instant::now();
         let mut ema_face = crate::face::EmaBox::new(0.35);
+        // P2 matting state: one persistent RVM session for the whole run
+        // (recurrence carries across frames). Dropped on first inference
+        // error so a bad frame can't spam notices.
+        let mut rvm = if self.options.bokeh != BokehMode::Off
+            && registry.is_ready("rvm_mobilenetv3")
+        {
+            match crate::rvm::RvmMatte::open() {
+                Ok(m) => {
+                    notices.push(
+                        "RVM matting active: person matte protects the subject in P2".to_string(),
+                    );
+                    Some(m)
+                }
+                Err(e) => {
+                    notices.push(format!("RVM session failed ({e}); depth-only bokeh"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         loop {
             check_cancel(cancel)?;
             // Exact-size frame read (EOF = clean end).
@@ -943,20 +968,71 @@ impl MasterJob {
             prev = Some(denoised.clone());
             send_progress(progress, "1/5 denoise", done, total, t_video);
 
-            // P2: bokeh (depth-driven) or passthrough.
+            // P2: bokeh (depth-driven, RVM person-matte protected) or passthrough.
+            const FOCUS_DEPTH: f32 = 0.35;
+            // Depth map when its model is ready (None + notice otherwise).
+            // NOTE: denoised is RGBA8; the depth net wants RGB triplets, so
+            // the alpha channel is stripped first (same for UltraFace below).
+            let depth = if self.options.bokeh == BokehMode::Off {
+                None
+            } else {
+                let rgb3: Vec<u8> = denoised
+                    .as_chunks::<4>().0.iter()
+                    .flat_map(|px| [px[0], px[1], px[2]])
+                    .collect();
+                depth_map_opt(&registry, &rgb3, vw, vh, &mut notices)
+            };
+            // Person matte when RVM is up (None on error; state dropped).
+            let alpha: Option<Vec<f32>> = match rvm.as_mut() {
+                Some(m) if self.options.bokeh != BokehMode::Off => {
+                    let rgb01: Vec<f32> = denoised
+                        .as_chunks::<4>().0.iter()
+                        .flat_map(|px| {
+                            [
+                                f32::from(px[0]) / 255.0,
+                                f32::from(px[1]) / 255.0,
+                                f32::from(px[2]) / 255.0,
+                            ]
+                        })
+                        .collect();
+                    match m.alpha(&rgb01, vw, vh) {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            notices.push(format!("RVM matte failed ({e}); depth-only bokeh"));
+                            rvm = None;
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
             let bokehed = if self.options.bokeh == BokehMode::Off {
                 denoised
-            } else if let Some(depth) =
-                depth_map_opt(&registry, &denoised, vw, vh, &mut notices)
-            {
-                let coc = self.options.bokeh.max_coc_720p() * vh as f32 / 720.0;
-                let uni = uniform_bokeh(vw, vh, 0.35, 0.05, coc);
-                stages.bokeh.run(vw, vh, &[&denoised, &depth], &uni, None)?
             } else {
-                if !notices.iter().any(|n| n.contains("bokeh")) {
-                    notices.push("bokeh skipped: no depth model".to_string());
+                // Subject pulled to the focus plane wherever RVM sees a
+                // person; depth alone when RVM is down; alpha alone when
+                // depth is missing; passthrough when both are missing.
+                let combined: Option<Vec<u8>> = match (depth, alpha) {
+                    (Some(d), Some(a)) => {
+                        Some(crate::rvm::combine_depth_with_alpha(&d, &a, FOCUS_DEPTH))
+                    }
+                    (Some(d), None) => Some(d),
+                    (None, Some(a)) => Some(crate::rvm::depth_from_alpha(&a, FOCUS_DEPTH)),
+                    (None, None) => None,
+                };
+                match combined {
+                    Some(depth) => {
+                        let coc = self.options.bokeh.max_coc_720p() * vh as f32 / 720.0;
+                        let uni = uniform_bokeh(vw, vh, FOCUS_DEPTH, 0.05, coc);
+                        stages.bokeh.run(vw, vh, &[&denoised, &depth], &uni, None)?
+                    }
+                    None => {
+                        if !notices.iter().any(|n| n.contains("bokeh")) {
+                            notices.push("bokeh skipped: no depth or matte model".to_string());
+                        }
+                        denoised
+                    }
                 }
-                denoised
             };
             send_progress(progress, "2/5 bokeh", done, total, t_video);
 
@@ -1010,11 +1086,17 @@ impl MasterJob {
             };
             send_progress(progress, "3/5 superres", done, total, t_video);
 
-            // P4: face recovery (UltraFace + EMA + blend cap) or passthrough.
+            // P4: face recovery (UltraFace + EMA + CodeFormer/GFPGAN + blend
+            // cap) or passthrough.
             let faced = if self.options.face_strength > 0.0
                 && registry.is_ready("ultraface_rfb640")
             {
-                match ultraface_detect(&sr_rgb, cw, ch) {
+                // UltraFace wants RGB triplets (sr_rgb is RGBA8).
+                let sr_rgb3: Vec<u8> = sr_rgb
+                    .as_chunks::<4>().0.iter()
+                    .flat_map(|px| [px[0], px[1], px[2]])
+                    .collect();
+                match ultraface_detect(&sr_rgb3, cw, ch) {
                     Ok(dets) => {
                         // Detector yields center-form boxes; EMA smooths them.
                         ema_face.update(dets.into_iter().next());

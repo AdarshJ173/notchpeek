@@ -13,6 +13,7 @@ pub mod gpu;
 pub mod pipeline;
 pub mod providers;
 pub mod registry;
+pub mod rvm;
 pub mod tiling;
 pub mod wgsl;
 
@@ -25,6 +26,9 @@ pub use face::{EmaBox, FaceBox, MAX_FACE_BLEND, apply_face_blend, clamp_blend, f
 pub use gpu::{
     PreparedPass, headless, mean_luma_rgba8, residual_variance, run_compute_rgba8,
     uniform_bokeh, uniform_bytes, uniform_denoise, uniform_finish, uniform_mixed,
+};
+pub use rvm::{
+    RvmMatte, combine_depth_with_alpha, depth_from_alpha, rec_shapes, working_res,
 };
 pub use providers::{
     build_session, describe_inputs, describe_outputs, ort_env, preferred_provider_order,
