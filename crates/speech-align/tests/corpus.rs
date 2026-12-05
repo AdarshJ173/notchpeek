@@ -320,7 +320,7 @@ fn run_once(
     let mut max_spoken = 0usize;
     let mut trace: Vec<(f32, usize, usize, usize, bool)> = Vec::new();
     let mut frame = [0.0f32; VAD_FRAME_SAMPLES];
-    #[allow(clippy::chunks_exact_with_const_size)]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     let mut chunks = audio.chunks_exact(512);
     loop {
         let tick = std::time::Instant::now();
