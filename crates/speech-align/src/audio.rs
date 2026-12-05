@@ -142,7 +142,7 @@ pub fn init_ort_environment() -> Result<(), String> {
 }
 
 /// The process-wide shared ORT environment (see [`init_ort_environment`]).
-pub(crate) fn shared_ort_environment() -> Result<ort::environment::Environment, String> {
+pub fn shared_ort_environment() -> Result<ort::environment::Environment, String> {
     use std::sync::OnceLock;
     static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
     ENV.get_or_init(|| {

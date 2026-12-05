@@ -10,23 +10,13 @@
 //! without changing callers.
 
 use std::path::Path;
-use std::sync::OnceLock;
 
-/// Global ORT environment, initialized once per process.
-static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
-
-/// Initialize (or reuse) the global ORT environment. Never panics; errors
-/// are returned as strings.
+/// The process-wide ORT environment. ORT allows exactly one environment per
+/// process, so cinema-master shares the instance owned by `speech-align`
+/// (VAD/ASR) instead of creating a second one, which would fail with
+/// "only one environment is allowed per process".
 pub fn ort_env() -> Result<ort::environment::Environment, String> {
-    if let Some(env) = ORT_ENV.get() {
-        return Ok(env.clone());
-    }
-    let env = ort::init()
-        .with_name("lenspeak-cinema")
-        .build()
-        .map_err(|e| format!("ort init: {e}"))?;
-    let _ = ORT_ENV.set(env.clone());
-    Ok(env)
+    speech_align::shared_ort_environment()
 }
 
 /// Provider preference order for this platform (most preferred first).

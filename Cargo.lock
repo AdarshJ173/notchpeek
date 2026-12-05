@@ -544,6 +544,7 @@ dependencies = [
  "ort",
  "reqwest",
  "serde",
+ "speech-align",
  "tokio",
  "wgpu",
 ]
