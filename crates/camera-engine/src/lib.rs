@@ -6,11 +6,17 @@
 //! (used by the LUT-file test below and by M4/M5 grading) plus compiled
 //! device-enumeration paths for nokhwa (all platforms) and v4l (Linux).
 
+pub mod controls;
 pub mod decode;
 pub mod devices;
 pub mod formats;
 pub mod lut;
 
+pub use controls::{
+    CID_AUTO_WHITE_BALANCE, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO, CID_GAIN, CID_SHARPNESS,
+    CID_WHITE_BALANCE_TEMPERATURE, ControlCaps, EXPOSURE_AUTO, EXPOSURE_MANUAL, UvcSettings,
+    apply_spec_defaults, apply_uvc_settings, query_control_caps,
+};
 pub use decode::{PixelLayout, decode_mjpg, nv12_to_rgb24, yuyv_to_rgb24};
 pub use devices::{camera_count, list_cameras, open_v4l_device, preview_texture_format, preview_texture_usage};
 pub use formats::{CaptureFormat, MIN_RAW_FPS, MJPG_FOURCC, RAW_FOURCCS, enumerate_device_formats, negotiate};
