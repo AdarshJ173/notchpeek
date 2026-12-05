@@ -6,8 +6,13 @@
 //! M1 provides the real building blocks below, all unit-tested, with a tiny
 //! compiled use of each dependency (cpal, ringbuf, rubato, ort, hound).
 
+pub mod align;
 pub mod audio;
 pub mod phonetics;
 
+pub use align::{
+    ADVANCE_CONFIDENCE, MAX_HYPOTHESIS_TOKENS, SNAPBACK_CONFIDENCE, WINDOW_AHEAD,
+    WINDOW_BACK, AlignDecision, AlignKind, Aligner, Script, ScriptWord,
+};
 pub use audio::{default_input_name, default_output_name, init_ort_environment, list_input_names, make_resampler, open_ring, ort_api_minor_version, resample_chunk, wav_spec_48k_mono};
-pub use phonetics::{levenshtein, normalize_word, similarity, soundex};
+pub use phonetics::{double_metaphone, double_metaphone_primary, levenshtein, normalize_word, similarity, soundex, token_score, token_score_normalized, token_score_with_keys};
