@@ -2,11 +2,13 @@
 //!
 //! Safety rule (kept from M1): [`ModelRegistry::download`] refuses any
 //! entry whose `verified` flag is false. Every URL below was checked with an
-//! HTTP range request (`curl -r 0-1`) before being added; models with no
-//! verifiable public ONNX are NOT listed (see [`DROPPED_MODELS`]) and the
-//! pipeline degrades gracefully without them.
+//! HTTP range request (`curl -r 0-1`) before being added.
 //!
-//! Verified 2026-12-05 (all returned HTTP 206 + a stable `content-length`):
+//! Verified 2026-12-05 (all returned HTTP 206 + a stable `content-length`,
+//! then full-downloaded to `/home/aaj7/scratch-m5b/models` with byte-exact
+//! sizes, loaded in ort 2.0.0-rc.15, and run on real frames — see the
+//! gated tests in `tests/models_real.rs` and the stage wiring in
+//! [`crate::pipeline`]):
 //! * Silero VAD v5 — snakers4/silero-vad `src/silero_vad/data/silero_vad.onnx`
 //! * Moonshine tiny encoder/decoder — `onnx-community/moonshine-tiny-ONNX`
 //! * Depth Anything V2 small — `onnx-community/depth-anything-v2-small`
@@ -17,27 +19,25 @@
 //! * GFPGAN v1.4 — `HowToSD/GFPGAN-ONNX` (`GFPGANv1.4.onnx`)
 //! * CodeFormer — `bluefoxcreation/Codeformer-ONNX` (`codeformer.onnx`)
 //! * DeepFilterNet3 enc/erb_dec/df_dec — `Alice-Sabrina-Ivy/deepfilternet3-onnx`
+//! * Zero-DCE++ — `Hawkynt/photomanager-models` (`zero-dce-pp.onnx`, 51 927 B,
+//!   single `input`->`enhanced` graph, dynamic HW; upstream code is
+//!   Li-Chongyi/Zero-DCE_extension, marked research-only/CC BY-NC 4.0 —
+//!   runtime download only, never bundled)
+//! * RVM MobileNetV3 fp32 — `PeterL1n/RobustVideoMatting` v1.0.0 release
+//!   asset `rvm_mobilenetv3_fp32.onnx` (14 975 696 B, opset 12; inputs
+//!   `src`+`r1i..r4i`+`downsample_ratio`, outputs `fgr`+`pha`+`r1o..r4o`;
+//!   GPL-3.0 — runtime download only, never bundled or linked in)
+//! * SPAN x2 ch48 — `notaneimu/onnx-image-models` (`2x-spanx2-ch48.onnx`,
+//!   1 659 067 B, batch-1 `image`->`output` 2x; author weights Apache-2.0)
 
 use std::path::{Path, PathBuf};
 
-/// Models the pipeline wants but for which NO verifiable public ONNX exists
-/// (only .pth/.tflite mirrors found on 2026-12-05). They are deliberately
-/// absent from the registry; the pipeline's graceful-degradation paths cover
-/// each one. Re-check before adding any URL here.
-pub const DROPPED_MODELS: &[(&str, &str)] = &[
-    (
-        "zero_dce_pp",
-        "only .pth/.tflite mirrors found (Juanum/Zero-DCE, mlboydaisuke tflite); no public ONNX",
-    ),
-    (
-        "rvm_mobilenetv3",
-        "only .pth mirrors found (SJTU-TES/arun100520 RobustVideoMatting); no public ONNX",
-    ),
-    (
-        "span_x2",
-        "no public SPAN super-resolution ONNX found (Real-ESRGAN x2 covers the slot)",
-    ),
-];
+/// Models the pipeline wants but for which NO verifiable public ONNX exists.
+/// Empty right now: every previously dropped model (Zero-DCE++, RVM
+/// MobileNetV3, SPAN x2) now has a verified public ONNX above, proven by a
+/// real local inference run. Keep the constant (and its test) so a future
+/// gap stays documented instead of silent.
+pub const DROPPED_MODELS: &[(&str, &str)] = &[];
 
 /// One ONNX (or weight) asset needed by a pipeline stage.
 #[derive(Debug, Clone)]
@@ -126,6 +126,24 @@ impl Default for ModelRegistry {
                     "superres",
                     "https://huggingface.co/SceneWorks/real-esrgan-onnx/resolve/main/real_esrgan_x2.onnx",
                     67_073_434,
+                ),
+                entry(
+                    "span_x2",
+                    "superres",
+                    "https://huggingface.co/notaneimu/onnx-image-models/resolve/main/2x-spanx2-ch48.onnx",
+                    1_659_067,
+                ),
+                entry(
+                    "zero_dce_pp",
+                    "lowlight",
+                    "https://huggingface.co/Hawkynt/photomanager-models/resolve/main/zero-dce-pp.onnx",
+                    51_927,
+                ),
+                entry(
+                    "rvm_mobilenetv3",
+                    "matting",
+                    "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx",
+                    14_975_696,
                 ),
                 entry(
                     "gfpgan_v14",
@@ -376,6 +394,9 @@ mod tests {
             "deepfilternet3_erb",
             "deepfilternet3_df",
             "real_esrgan_x2",
+            "span_x2",
+            "zero_dce_pp",
+            "rvm_mobilenetv3",
             "ultraface_rfb640",
             "scrfd_2_5g",
             "depth_anything_v2_small",
@@ -401,16 +422,19 @@ mod tests {
     }
 
     #[test]
-    fn dropped_models_are_documented_not_silent() {
-        assert!(!DROPPED_MODELS.is_empty());
-        let names: Vec<_> = DROPPED_MODELS.iter().map(|(n, _)| *n).collect();
-        for want in ["zero_dce_pp", "rvm_mobilenetv3", "span_x2"] {
-            assert!(names.contains(&want), "{want} must be listed as dropped");
-        }
-        // Dropped models must NOT be downloadable.
+    fn formerly_dropped_models_are_now_verified() {
+        // Zero-DCE++, RVM MobileNetV3, SPAN x2 each had "no public ONNX"
+        // notes before; all three now have verified registry entries proven
+        // by real local runs (see tests/models_real.rs). Nothing may sit in
+        // both lists at once.
+        assert!(DROPPED_MODELS.is_empty(), "{DROPPED_MODELS:?}");
         let reg = ModelRegistry::default();
-        assert!(reg.entry("span_x2").is_none());
-        assert!(reg.entry("rvm_mobilenetv3").is_none());
+        for want in ["span_x2", "rvm_mobilenetv3", "zero_dce_pp"] {
+            let e = reg.entry(want).unwrap_or_else(|| panic!("{want} must be registered"));
+            assert!(e.verified, "{want} must be verified");
+            assert!(e.url.unwrap().starts_with("https://"));
+            assert!(e.size_bytes.unwrap_or(0) > 0);
+        }
     }
 
     #[test]
