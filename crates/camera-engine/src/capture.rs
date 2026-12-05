@@ -180,9 +180,9 @@ pub const FALLBACK_FPS_THRESHOLD: f32 = 20.0;
 /// Frames (driver clock) the fallback logic waits for before judging.
 pub const FALLBACK_WARMUP_FRAMES: u64 = 25;
 
-/// Pick a 720p MJPG fallback from the enumerated modes: prefer one sustaining
-/// >= 24 fps, else the fastest 720p MJPG mode. `None` when no 720p MJPG mode
-/// exists.
+/// Pick a 720p MJPG fallback from the enumerated modes: prefer one holding
+/// at least 24 fps, else the fastest 720p MJPG mode. `None` when no 720p
+/// MJPG mode exists.
 pub fn pick_720p_fallback(offered: &[CaptureFormat]) -> Option<CaptureFormat> {
     let mut modes: Vec<CaptureFormat> = offered
         .iter()
@@ -432,9 +432,11 @@ fn run_v4l_loop(
             // Driver-clock accounting (pre-decode): sensor rate + drops.
             let mut st = stats.lock();
             st.driver_frames += 1;
-            let us = (meta.timestamp.sec as i64)
+            let us = meta
+                .timestamp
+                .sec
                 .saturating_mul(1_000_000)
-                .saturating_add(meta.timestamp.usec as i64)
+                .saturating_add(meta.timestamp.usec)
                 .max(0) as u64;
             if us > 0 {
                 if st.driver_first_us.is_none() {

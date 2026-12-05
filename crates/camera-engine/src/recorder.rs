@@ -846,13 +846,16 @@ fn run_writer(
     let mut audio_done = false;
     let mut audio_pending_dropped = 0u64;
     let mut spin = 0u64;
+    // Noisy loop tracing, off unless explicitly enabled (used to diagnose a
+    // staging stall: staged bytes that never drain while ffmpeg is wedged).
+    let trace = std::env::var("LENSPEAK_DEBUG_RECORDER").is_ok();
     // Watchdog: once both producers are gone, the drain must finish quickly.
     // If ffmpeg wedges mid-stream the loop would otherwise spin forever on
     // an undrainable remainder; time out into finalize (EOF + kill + stderr).
     let mut drain_start: Option<Instant> = None;
     loop {
         spin += 1;
-        if spin % 2000 == 0 {
+        if trace && spin.is_multiple_of(2000) {
             eprintln!(
                 "recorder writer: staged={staged_bytes}B pending={} stream={} video_done={video_done} audio_done={audio_done} flushed={flushed_frames}",
                 pending.len(),
