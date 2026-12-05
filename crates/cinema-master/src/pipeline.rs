@@ -853,15 +853,6 @@ impl MasterJob {
             }
             done += 1;
 
-            // TEMP-PROFILE (removed before commit)
-            let t_phase = Instant::now();
-            let mut t_marks: Vec<(&str, u128)> = Vec::new();
-            let mut t_last = Instant::now();
-            macro_rules! mark { ($name:expr) => {{
-                let now = Instant::now();
-                t_marks.push(($name, now.duration_since(t_last).as_micros()));
-                t_last = now;
-            }}; }
 
             // RGB → RGBA for the WGSL stages.
             let mut rgba = vec![0u8; (vw * vh * 4) as usize];
@@ -875,7 +866,7 @@ impl MasterJob {
             // P1: Zero-DCE++ low-light enhancement (gated) + temporal denoise.
             let t0 = Instant::now();
             let luma = mean_luma_rgba8(&rgba);
-            mark!("rgba+luma");
+
             let boost = if luma < 0.35 { 1.0 } else { 0.0 };
             // Neural low-light lift before the WGSL denoise: the denoise
             // stage then cleans up resampling softness on a bright frame.
@@ -985,7 +976,6 @@ impl MasterJob {
                     }
                 }
             };
-            mark!("p2");
             send_progress(progress, "2/5 bokeh", done, total, t_video);
 
             // P3: super-resolution (neural tiled when a model is up, else
@@ -1045,7 +1035,6 @@ impl MasterJob {
             } else {
                 (bokehed, vw, vh)
             };
-            mark!("p3");
             send_progress(progress, "3/5 superres", done, total, t_video);
 
             // P4: face recovery (UltraFace + EMA + CodeFormer/GFPGAN with
@@ -1152,7 +1141,6 @@ impl MasterJob {
             } else {
                 sr_rgb
             };
-            mark!("p4");
             send_progress(progress, "4/5 face", done, total, t_video);
 
             // P5: film finish (ACES + LUT + vignette + deterministic grain).
@@ -1160,12 +1148,7 @@ impl MasterJob {
             let uni = uniform_finish(cw, ch, lut_size, self.options.grain, seed, 0.25);
             let finished = stages.finish.run(cw, ch, &[&faced], &uni, Some(&lut_bytes))?;
             send_progress(progress, "5/5 finish", done, total, t_video);
-            if done % 30 == 0 {
-                let mut tot = 0u128;
-                let parts: Vec<String> = t_marks.iter().map(|(n, us)| { tot += us; format!("{n}={}ms", *us as f64 / 1000.0) }).collect();
-                eprintln!("PROFILE frame {done}: {} total={}ms", parts.join(" "), tot as f64 / 1000.0);
-            }
-            let t_tail = Instant::now();
+
 
             // RGBA → RGB into the encoder.
             let mut rgb_out = vec![0u8; (cw * ch * 3) as usize];
@@ -1174,9 +1157,6 @@ impl MasterJob {
             }
             if enc_stdin.write_all(&rgb_out).is_err() {
                 break; // encoder went away; finish below surfaces the error
-            }
-            if done % 30 == 0 {
-                eprintln!("PROFILE frame {done}: tail {:?}", t_tail.elapsed());
             }
             let _ = t0;
         }
