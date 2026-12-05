@@ -35,10 +35,10 @@ pub enum Tab {
 
 pub enum RecState {
     Idle,
-    /// Countdown running on the notch; lane spawns on `CountdownFinished`.
-    Arming,
     Recording {
         lane: TakeLane,
+        /// Lane warmed up during the countdown and waiting for `Go`.
+        armed: bool,
         t0: Instant,
         raw_path: PathBuf,
         script_id: Option<String>,
@@ -445,8 +445,13 @@ impl StudioApp {
         for ev in events {
             match ev {
                 NotchEvent::CountdownFinished => {
-                    if matches!(self.rec, RecState::Arming) {
-                        self.begin_lane();
+                    if let RecState::Recording { lane, armed, t0, .. } = &mut self.rec {
+                        if *armed {
+                            lane.go();
+                            *armed = false;
+                            *t0 = Instant::now();
+                            self.status_msg = "Recording…".to_string();
+                        }
                     }
                 }
                 NotchEvent::CloseRequested => {
@@ -770,17 +775,21 @@ impl StudioApp {
             n.show();
         }
         if self.countdown_enabled {
-            self.rec = RecState::Arming;
-            if let Some(n) = &self.notch {
-                n.start_countdown();
+            // Arm the lane NOW (models + ffmpeg warm up during the 3-2-1);
+            // `CountdownFinished` releases it so no word is lost.
+            self.begin_lane(true);
+            if matches!(self.rec, RecState::Recording { .. }) {
+                if let Some(n) = &self.notch {
+                    n.start_countdown();
+                }
+                self.status_msg = "3-2-1…".to_string();
             }
-            self.status_msg = "3-2-1…".to_string();
         } else {
-            self.begin_lane();
+            self.begin_lane(false);
         }
     }
 
-    fn begin_lane(&mut self) {
+    fn begin_lane(&mut self, armed: bool) {
         let fmt = match self.cam_format {
             Some(f) => f,
             None => {
@@ -804,20 +813,33 @@ impl StudioApp {
             line_height_px: self.line_height(),
             engine: self.config.notch.scroll_engine,
             wpm: self.config.notch.manual_wpm,
+            armed,
         };
         let lane = TakeLane::start(params, Arc::clone(&self.clock));
         self.rec = RecState::Recording {
             lane,
+            armed,
             t0: Instant::now(),
             raw_path,
             script_id: self.loaded_id.clone(),
             paused: false,
         };
-        self.status_msg = "Recording…".to_string();
+        self.status_msg =
+            if armed { "3-2-1…".to_string() } else { "Recording…".to_string() };
     }
 
     pub fn stop_take(&mut self, master_after: bool) {
         match std::mem::replace(&mut self.rec, RecState::Idle) {
+            // Cancelled while still armed (countdown): nothing was captured.
+            RecState::Recording { lane, armed: true, .. } => {
+                drop(lane);
+                if let Some(n) = &self.notch {
+                    if !self.calib_preview {
+                        n.hide();
+                    }
+                }
+                self.status_msg = "Countdown cancelled.".to_string();
+            }
             RecState::Recording { lane, t0, raw_path, script_id, .. } => {
                 lane.request_stop();
                 // The lane thread keeps running just long enough to flush the
@@ -831,17 +853,6 @@ impl StudioApp {
                     master_after,
                 };
                 self.status_msg = "Finalizing take…".to_string();
-            }
-            // Cancelling during the countdown: never start the lane. The
-            // notch countdown has no remote-cancel, so hide the window and
-            // let the stray CountdownFinished fall on Idle (ignored).
-            RecState::Arming => {
-                if let Some(n) = &self.notch {
-                    if !self.calib_preview {
-                        n.hide();
-                    }
-                }
-                self.status_msg = "Countdown cancelled.".to_string();
             }
             other => self.rec = other,
         }
@@ -959,6 +970,7 @@ impl StudioApp {
 
     fn handle_lane_event(&mut self, ev: LaneEvent) {
         match ev {
+            LaneEvent::Ready => {}
             LaneEvent::Levels { energy, dbfs, speaking } => {
                 self.energy = energy;
                 self.dbfs = dbfs;

@@ -265,9 +265,31 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
         line_height_px: line_height,
         engine: config.notch.scroll_engine,
         wpm: config.notch.manual_wpm,
+        armed: true,
     };
     let lane = TakeLane::start(params, Arc::clone(&clock));
-    stage(4, "take lane started (recorder + mic + VAD/ASR)");
+    // Same as the UI: the lane warms up (models + ffmpeg) while armed, then
+    // `go()` starts capture, so the recording begins exactly at "Go".
+    let warm_deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut ready = false;
+    while !ready && Instant::now() < warm_deadline {
+        for ev in lane.events().try_iter() {
+            match ev {
+                LaneEvent::Ready => ready = true,
+                LaneEvent::Notice(n) => println!("e2e: lane notice: {n}"),
+                LaneEvent::Error(e) => return Err(format!("take lane error: {e}")),
+                _ => {}
+            }
+        }
+        // keep the camera drained while warming up
+        for _ in camera.frames().try_iter() {}
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !ready {
+        return Err("take lane never became ready (30 s)".to_string());
+    }
+    lane.go();
+    stage(4, "take lane armed + released (recorder + mic + VAD/ASR)");
 
     // --- 5/7: record N s from the REAL webcam + mic ---
     let t0 = Instant::now();
@@ -301,6 +323,7 @@ fn e2e_inner(args: &[String]) -> Result<String, String> {
                     scroll_seen += 1;
                     last_line = line_index + 1;
                 }
+                LaneEvent::Ready => {}
                 LaneEvent::Notice(n) => println!("e2e: lane notice: {n}"),
                 LaneEvent::Error(e) => return Err(format!("take lane error: {e}")),
                 LaneEvent::TakeDone { .. } => return Err("lane finished before stop".to_string()),

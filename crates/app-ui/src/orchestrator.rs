@@ -47,6 +47,11 @@ pub struct TakeParams {
     pub line_height_px: f32,
     pub engine: ScrollEngine,
     pub wpm: f32,
+    /// `true`: load models + start the ffmpeg child, emit [`LaneEvent::Ready`]
+    /// and WAIT for [`LaneCmd::Go`] before capturing anything (arm during the
+    /// 3-2-1 countdown so no spoken word is lost to model-load latency).
+    /// `false`: start capturing as soon as loading finishes.
+    pub armed: bool,
 }
 
 /// Commands UI → lane (bounded, non-blocking).
@@ -55,6 +60,8 @@ pub enum LaneCmd {
     SetPaused(bool),
     SetWpm(f32),
     SetEngine(ScrollEngine, f32),
+    /// Begin capturing (only meaningful for an armed lane).
+    Go,
     Stop,
 }
 
@@ -73,6 +80,8 @@ pub enum LaneEvent {
         voice_energy: f32,
         speaking: bool,
     },
+    /// Models loaded and recorder spawned; an armed lane now awaits `Go`.
+    Ready,
     Notice(String),
     Error(String),
     TakeDone {
@@ -146,6 +155,11 @@ impl TakeLane {
         &self.event_rx
     }
 
+    /// Release an armed lane: capture starts now.
+    pub fn go(&self) {
+        let _ = self.cmd_tx.try_send(LaneCmd::Go);
+    }
+
     /// Non-blocking stop request; the lane emits `TakeDone` (or `Error`)
     /// and exits on its own. No join here, so the UI never freezes.
     pub fn request_stop(&self) {
@@ -187,29 +201,6 @@ fn lane_main(
         let _ = event_tx.try_send(ev);
     };
 
-    // --- recorder (supervised ffmpeg child; pre-probed encoder preferred) ---
-    let recorder = match start_recording(
-        params.raw_path.clone(),
-        params.video,
-        AudioParams::stereo_48k(),
-        params.encoder.clone(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            emit(LaneEvent::Error(format!("recorder failed to start: {e}")));
-            return;
-        }
-    };
-
-    // --- audio capture: own cpal stream → ring → FrontEnd ---
-    let audio = match AudioTap::start(&params.wav_path, Arc::clone(&clock)) {
-        Ok(a) => a,
-        Err(e) => {
-            emit(LaneEvent::Error(format!("audio capture failed: {e}")));
-            return;
-        }
-    };
-
     // --- scroll driver + VAD + optional ASR ---
     let align_script = AlignScript::from_text(&params.script_body, params.line_height_px);
     let line_of_word: Vec<usize> =
@@ -237,13 +228,61 @@ fn lane_main(
             "Silero VAD missing — energy-gate VAD in use".to_string(),
         ));
     }
-    let mut vad_buf: Vec<f32> = Vec::with_capacity(VAD_FRAME_SAMPLES * 2);
+    // --- recorder (supervised ffmpeg child; pre-probed encoder preferred) ---
+    let recorder = match start_recording(
+        params.raw_path.clone(),
+        params.video,
+        AudioParams::stereo_48k(),
+        params.encoder.clone(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            emit(LaneEvent::Error(format!("recorder failed to start: {e}")));
+            return;
+        }
+    };
+
+    emit(LaneEvent::Ready);
+    // Armed lanes idle here (models + ffmpeg already warm) until the
+    // countdown ends, so capture starts exactly at "Go".
+    let mut stop_requested = false;
     let mut paused = false;
+    let mut go = !params.armed;
+    while !go {
+        match cmd_rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(LaneCmd::Go) => go = true,
+            Ok(LaneCmd::Stop) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                // Cancelled during the countdown: nothing was captured.
+                let _ = recorder.stop();
+                let _ = std::fs::remove_file(&params.raw_path);
+                return;
+            }
+            Ok(LaneCmd::SetPaused(p)) => paused = p,
+            Ok(LaneCmd::SetWpm(w)) => driver.set_wpm(w),
+            Ok(LaneCmd::SetEngine(m, w)) => {
+                driver.set_mode(m);
+                driver.set_wpm(w);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    // Discard frames queued while warming up; the take starts now.
+    while video_rx.try_recv().is_ok() {}
+
+    // --- audio capture: own cpal stream → ring → FrontEnd ---
+    let audio = match AudioTap::start(&params.wav_path, Arc::clone(&clock)) {
+        Ok(a) => a,
+        Err(e) => {
+            emit(LaneEvent::Error(format!("audio capture failed: {e}")));
+            return;
+        }
+    };
+
+    let mut vad_buf: Vec<f32> = Vec::with_capacity(VAD_FRAME_SAMPLES * 2);
     let mut last_tick = std::time::Instant::now();
     let expect_bytes = params.video.width as usize * params.video.height as usize * 3;
     let mut last_levels = std::time::Instant::now();
     let mut speaking = false;
-    let mut stop_requested = false;
 
     loop {
         // Drain UI commands (non-blocking).
@@ -255,6 +294,7 @@ fn lane_main(
                     driver.set_mode(mode);
                     driver.set_wpm(wpm);
                 }
+                LaneCmd::Go => {}
                 LaneCmd::Stop => stop_requested = true,
             }
         }
@@ -695,6 +735,7 @@ mod tests {
             line_height_px: 30.0,
             engine: ScrollEngine::ManualWpm,
             wpm: 145.0,
+            armed: false,
         };
         assert_eq!(p.clone().wpm, 145.0);
     }
@@ -723,6 +764,7 @@ mod tests {
             line_height_px: 30.0,
             engine: ScrollEngine::ManualWpm,
             wpm: 600.0,
+            armed: false,
         };
         let clock = Arc::new(MediaClock::new(48_000));
         let lane = TakeLane::start(params, clock);
@@ -748,6 +790,7 @@ mod tests {
             });
             for ev in lane.events().try_iter() {
                 match ev {
+                    LaneEvent::Ready => {}
                     LaneEvent::Levels { .. } => levels_seen += 1,
                     LaneEvent::Scroll { .. } => scroll_seen += 1,
                     LaneEvent::TakeDone { .. } => panic!("take finished before stop"),
