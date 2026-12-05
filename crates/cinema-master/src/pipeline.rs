@@ -906,6 +906,24 @@ impl MasterJob {
         let mut rgb = vec![0u8; frame_bytes];
         let t_video = Instant::now();
         let mut ema_face = crate::face::EmaBox::new(0.35);
+        // P1 helper: persistent Zero-DCE++ session for dark frames (opened
+        // once per run, dropped after — VRAM-safe like every AI stage).
+        let mut zdce = if registry.is_ready("zero_dce_pp") {
+            match crate::zdce::Zdce::open() {
+                Ok(z) => {
+                    notices.push(
+                        "Zero-DCE++ active: frames below luma 0.35 are enhanced first".to_string(),
+                    );
+                    Some(z)
+                }
+                Err(e) => {
+                    notices.push(format!("Zero-DCE++ session failed ({e}); WGSL-only denoise"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // P2 matting state: one persistent RVM session for the whole run
         // (recurrence carries across frames). Dropped on first inference
         // error so a bad frame can't spam notices.
@@ -958,10 +976,45 @@ impl MasterJob {
                 dst[3] = 255;
             }
 
-            // P1: temporal denoise (+ low-light temporal boost gate).
+            // P1: Zero-DCE++ low-light enhancement (gated) + temporal denoise.
             let t0 = Instant::now();
             let luma = mean_luma_rgba8(&rgba);
             let boost = if luma < 0.35 { 1.0 } else { 0.0 };
+            // Neural low-light lift before the WGSL denoise: the denoise
+            // stage then cleans up resampling softness on a bright frame.
+            let rgba = match zdce.as_mut() {
+                Some(z) if luma < crate::zdce::ZDCE_LUMA_GATE => {
+                    let rgb01: Vec<f32> = rgba
+                        .as_chunks::<4>().0.iter()
+                        .flat_map(|px| {
+                            [
+                                f32::from(px[0]) / 255.0,
+                                f32::from(px[1]) / 255.0,
+                                f32::from(px[2]) / 255.0,
+                            ]
+                        })
+                        .collect();
+                    match z.enhance(&rgb01, vw, vh) {
+                        Ok(enh) => enh
+                            .as_chunks::<3>().0.iter()
+                            .flat_map(|px| {
+                                [
+                                    (px[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                    (px[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                    (px[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                    255,
+                                ]
+                            })
+                            .collect(),
+                        Err(e) => {
+                            notices.push(format!("Zero-DCE++ failed ({e}); WGSL-only denoise"));
+                            zdce = None;
+                            rgba
+                        }
+                    }
+                }
+                _ => rgba,
+            };
             let prev_ref = prev.as_deref().unwrap_or(&rgba);
             let uni = uniform_denoise(vw, vh, 0.5, 0.06, 150.0, boost);
             let denoised = stages.denoise.run(vw, vh, &[&rgba, prev_ref], &uni, None)?;

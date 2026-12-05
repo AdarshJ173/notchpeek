@@ -16,6 +16,7 @@ pub mod registry;
 pub mod rvm;
 pub mod tiling;
 pub mod wgsl;
+pub mod zdce;
 
 pub use audio::{
     MasterOptions, MasteredAudio, SoftKneeCompressor, db_to_linear, denoise_silence_frame,
@@ -44,6 +45,7 @@ pub use tiling::{
     tile_size_for, upscale_lanczos3,
 };
 pub use registry::{ModelEntry, ModelRegistry};
+pub use zdce::{ZDCE_LUMA_GATE, Zdce};
 pub use wgsl::{
     FILM_FINISH_WGSL, OPTICAL_BOKEH_WGSL, TEMPORAL_DENOISE_WGSL, parse_wgsl, validate_wgsl,
 };
