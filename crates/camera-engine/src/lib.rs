@@ -13,6 +13,7 @@ pub mod devices;
 pub mod formats;
 pub mod lut;
 pub mod preview;
+pub mod recorder;
 
 pub use controls::{
     CID_AUTO_WHITE_BALANCE, CID_EXPOSURE_ABSOLUTE, CID_EXPOSURE_AUTO, CID_GAIN, CID_SHARPNESS,
@@ -26,4 +27,9 @@ pub use formats::{CaptureFormat, MIN_RAW_FPS, MJPG_FOURCC, RAW_FOURCCS, enumerat
 pub use lut::{Lut, f32_to_f16_bits, max_abs_diff_from_identity, parse_cube_lut, upload_lut_3d};
 pub use preview::{
     GradeParams, InputLayout, PREVIEW_GRADE_WGSL, PreviewRenderer, validate_preview_shader,
+};
+pub use recorder::{
+    AUDIO_QUEUE_DEPTH, AudioParams, EncoderChoice, EncoderKind, FINALIZE_TIMEOUT, PUSH_TIMEOUT,
+    RecordingStats, RunningRecorder, VIDEO_QUEUE_DEPTH, build_ffmpeg_args, ffmpeg_path,
+    probe_encoders, render_devices, select_encoder, start_recording, test_encode,
 };

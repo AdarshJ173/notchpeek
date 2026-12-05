@@ -198,7 +198,9 @@ mod tests {
         // in this crate — instead decode a real camera-style JPEG produced
         // by ffmpeg (present on this host), proving the SIMD path on real
         // MJPG bytes. Skips gracefully when ffmpeg is missing.
-        let dir = std::env::temp_dir();
+        let dir = std::env::var("LENSPEAK_SCRATCH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
         let path = dir.join("lenspeak_m4_zune_probe.jpg");
         let status = std::process::Command::new("ffmpeg")
             .args([
