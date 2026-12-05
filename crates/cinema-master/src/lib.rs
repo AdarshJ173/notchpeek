@@ -8,9 +8,11 @@
 
 pub mod audio;
 pub mod df3;
+pub mod face;
 pub mod gpu;
 pub mod providers;
 pub mod registry;
+pub mod tiling;
 pub mod wgsl;
 
 pub use audio::{
@@ -18,10 +20,15 @@ pub use audio::{
     highpass_80hz, integrated_lufs_stereo, master_audio, meter_48k_stereo, nn_denoise_channel,
     peaking_eq, rms_dbfs, spectral_gate, synthetic_noisy_speech_secs, true_peak_db,
 };
+pub use face::{EmaBox, FaceBox, MAX_FACE_BLEND, apply_face_blend, clamp_blend, feathered_ellipse_mask};
 pub use gpu::{headless, mean_luma_rgba8, residual_variance, run_compute_rgba8};
 pub use providers::{
     build_session, describe_inputs, describe_outputs, ort_env, preferred_provider_order,
     select_provider,
+};
+pub use tiling::{
+    TILE_OVERLAP, Tile, accumulate_tile, detail_enhance, normalize_acc, plan_tiles,
+    tile_size_for, upscale_lanczos3,
 };
 pub use registry::{ModelEntry, ModelRegistry};
 pub use wgsl::{
